@@ -315,9 +315,9 @@ agy2apiは2つのストレージバックエンドに対応: **ローカルSQLit
 - `MODEL_REWRITE_RULES`: リライトルール、各 `[マッチ正規表現, 置換モデル名]`（デフォルト: 空）。上から最初にマッチしたものが有効、置換は正規表現の後方参照（例: `\1`）に対応。例: `gpt-4o` を `gemini-2.5-pro` にマッピング。パネル保存後すぐに有効
 
 **パフォーマンスと安定性の設定**
-- `RETRY_429_ENABLED`: 429エラー自動リトライの有効化（デフォルト: true）
-- `RETRY_429_MAX_RETRIES`: 429エラーの最大リトライ回数（デフォルト: 5）
-- `RETRY_429_INTERVAL`: 429エラーのリトライ間隔、秒単位（デフォルト: 1.0）
+- `RETRY_429_ENABLED`: エラー時の自動リトライを有効化（デフォルト: true）
+- `UPSTREAM_MAX_RETRIES`: 最大リトライ回数（デフォルト: 5、`0` でリトライなし）。旧設定 `RETRY_429_MAX_RETRIES` はフォールバックとして使用
+- `RETRY_429_INTERVAL`: エラー時のリトライ間隔（秒単位、デフォルト: 1）
 - `ANTI_TRUNCATION_MAX_ATTEMPTS`: 途切れ防止の最大リトライ回数（デフォルト: 3）
 
 **ネットワークとプロキシ設定**
@@ -327,8 +327,9 @@ agy2apiは2つのストレージバックエンドに対応: **ローカルSQLit
 - `PATH_PREFIX`: リバースプロキシがパスプレフィックスを保持する場合（例: `/AGY2API`）、バックエンドがルーティング前にプレフィックスを剥がすよう設定。デフォルト: 空（剥がさない）
 
 **自動化設定**
-- `AUTO_BAN`: クレデンシャル自動BANの有効化（デフォルト: false）
-- `AUTO_BAN_ERROR_CODES`: 自動BANをトリガーするエラーコード（デフォルト: 403）
+- `AUTO_BAN`: ルールによるクレデンシャルの自動無効化を許可（デフォルト: true）
+- `UPSTREAM_ERROR_RULES`: 組み込みの HTTP エラールールを置き換える JSON 配列（任意）。`[]` は HTTP エラールールなし
+- `AUTO_BAN_ERROR_CODES` と `RETRY_ERROR_CODES` は廃止。独自の設定は[上流エラールール](model-routing.md#上游错误规则)に移行
 
 **ログ設定**
 - `LOG_LEVEL`: ログレベル（DEBUG/INFO/WARNING/ERROR、デフォルト: INFO）

@@ -25,7 +25,6 @@ from log import log
 from src.credential_manager import (
     CredentialSelection,
     oauth_refresh_policy,
-    add_credential,
     get_available_model_ids,
     get_valid_credential,
     refresh_token,
@@ -581,7 +580,7 @@ async def _generation(body, headers, log_ctx, context, *, streaming: bool, nativ
                 # This is a local transport/protocol failure, not an upstream status match.
                 await log_attempt(500, False, local_error)
                 last_error = _gateway_error(500, local_error)
-                retry_kind = "same" if context.policy.retry_transport_failure else None
+                retry_kind = "same"
 
             if sent or not await context.wait(context.retry(retry_kind, retry_hint)):
                 yield last_error
@@ -606,13 +605,8 @@ async def _select_generation_credential(context, model_name, session_key, retry_
     if retry_kind == "same":
         return await get_valid_credential(**kwargs, preferred_email=failed_email, only_preferred=True,
                                           excluded_emails=context.excluded)
-    excluded = context.excluded | ({failed_email} if retry_kind == "legacy" else set())
-    selected = await get_valid_credential(**kwargs, preferred_email=context.last_email,
-                                          excluded_emails=excluded)
-    if selected is None and retry_kind == "legacy":
-        selected = await get_valid_credential(**kwargs, preferred_email=failed_email, only_preferred=True,
-                                              excluded_emails=context.excluded)
-    return selected
+    return await get_valid_credential(**kwargs, preferred_email=context.last_email,
+                                      excluded_emails=context.excluded)
 
 
 async def stream_request(body: Dict[str, Any], native: bool = False,
@@ -736,13 +730,14 @@ async def _refresh_credential_models(email, database, api_url: str, key, policy,
             return None
         credential_data = snapshot["credential_data"]
         force = force or key in _model_refresh_forced
-        if not force and not snapshot["needs_refresh"] and not await should_refresh_token(credential_data):
+        refresh_access_token = await should_refresh_token(credential_data)
+        if not force and not snapshot["needs_refresh"] and not refresh_access_token:
             return snapshot["supported_models"]
-        if not force and snapshot["models_retry_after"] and snapshot["models_retry_after"] > time.time():
+        if not force and snapshot["supported_models"] is None and not snapshot["needs_refresh"]:
             return None
         if apply_policy:
             policy = policy or await ErrorPolicy.load()
-        if await should_refresh_token(credential_data):
+        if refresh_access_token:
             if not apply_policy:
                 return None
             token = oauth_refresh_policy.set(policy)

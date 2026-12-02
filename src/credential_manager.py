@@ -22,7 +22,7 @@ from config import (
     get_credential_select_mode,
     get_retry_429_enabled,
     get_retry_429_interval,
-    get_retry_429_max_retries,
+    get_upstream_max_retries,
 )
 from src import session_cache
 from src.converter.antigravity_fix import resolve_profile
@@ -70,11 +70,15 @@ class CredentialSelection:
                 random.shuffle(pool)
         return self.snapshot
 
-    def reserve_probe(self, email: str) -> float | None:
+    def refresh_deadline(self) -> float:
         now = asyncio.get_running_loop().time()
         if self.probe_deadline is None:
             self.probe_deadline = now + MODEL_PROBE_TIMEOUT
-        if email in self.probed or len(self.probed) >= MODEL_PROBE_LIMIT or now >= self.probe_deadline:
+        return self.probe_deadline
+
+    def reserve_probe(self, email: str) -> float | None:
+        deadline = self.refresh_deadline()
+        if email in self.probed or len(self.probed) >= MODEL_PROBE_LIMIT or asyncio.get_running_loop().time() >= deadline:
             return None
         self.probed.add(email)
         return self.probe_deadline
@@ -87,7 +91,7 @@ class CredentialSelection:
 async def get_credential_model_ids(
     email: str, credential_data: Dict[str, Any], api_url: Optional[str] = None
 ) -> Optional[frozenset[str]]:
-    """通过统一刷新入口更新过期能力，再读取数据库的有效模型。"""
+    """通过统一刷新入口补查未知能力，再读取数据库的有效模型。"""
     # API 模块导入凭证管理，存在循环依赖，延迟导入。
     from src.api.antigravity import refresh_credential_models
     await refresh_credential_models(email, credential_data, force=False, api_url=api_url)
@@ -149,9 +153,12 @@ async def get_valid_credential(
     priorities = [email for email in (preferred_email, affinity) if email]
     known, unknown = await selection.candidates(database)
     deferred = []
-    for allow_probe, pool in ((False, [*priorities, *known]), (True, deferred)):
+    known_set = set(known)
+    for allow_probe in (False, True):
         if allow_probe:
-            pool.extend(unknown)
+            pool = [*sorted(deferred, key=lambda email: email not in known_set), *unknown]
+        else:
+            pool = [*priorities, *known]
         for email in dict.fromkeys(pool):
             if email in excluded or email in selection.rejected:
                 continue
@@ -182,8 +189,9 @@ async def _check_candidate(database, selection: CredentialSelection, email: str,
     if not allow_probe:
         return None, True
 
-    deadline = selection.reserve_probe(email)
-    if deadline is None:
+    # 已知支持的凭证只需更新令牌，不占用未知凭证的模型探测名额。
+    deadline = selection.refresh_deadline() if support is True else selection.reserve_probe(email)
+    if deadline is None or asyncio.get_running_loop().time() >= deadline:
         return None, True
     probe = _OAuthProbe(deadline)
     probe_token = _oauth_probe.set(probe)
@@ -203,23 +211,27 @@ async def _check_candidate(database, selection: CredentialSelection, email: str,
                 options = {"policy": selection.policy} if selection.policy is not None else {}
                 await refresh_credential_models(email, data, force=False, api_url=api_url,
                                                 probe_deadline=deadline,
-                                                on_failure=on_discovery_failure, **options)
+                                                on_failure=on_discovery_failure if support is None else None,
+                                                **options)
             else:
                 policy_token = oauth_refresh_policy.set(selection.policy)
                 try:
                     await refresh_token(data, email)
                 finally:
                     oauth_refresh_policy.reset(policy_token)
-            if discovery_failed or probe.should_switch or probe.terminal_failure is not None:
-                return None, False
-            current = await database.get_model_candidate_by_email(email, model_name, api_url)
-            if current and current[1] is True and not await should_refresh_token(current[0]):
-                return current[0], False
     except TimeoutError:
         log.debug(f"凭证探测超出共享时限: {email}")
+        if support is None:
+            return None, False
     finally:
         selection.terminal_oauth_failure = probe.terminal_failure
         _oauth_probe.reset(probe_token)
+    if discovery_failed or probe.should_switch or probe.terminal_failure is not None:
+        return None, False
+    # 补查超时也可沿用已验证能力，但令牌必须已成功刷新且凭证仍可用。
+    current = await database.get_model_candidate_by_email(email, model_name, api_url)
+    if current and current[1] is True and not await should_refresh_token(current[0]):
+        return current[0], False
     return None, False
 
 
@@ -428,7 +440,7 @@ async def _refresh_oauth_token(creds, database, email, previous, probe, deadline
         if action.retry != "same":
             return False
         if retries is None:
-            retries = max(0, await get_retry_429_max_retries()) if await get_retry_429_enabled() else 0
+            retries = await get_upstream_max_retries() if await get_retry_429_enabled() else 0
             interval = await get_retry_429_interval() if retries else 0.0
         delay = max(interval, failure.retry_after or 0.0)
         if not retries or now() + delay >= deadline:

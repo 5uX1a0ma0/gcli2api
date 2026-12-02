@@ -53,12 +53,9 @@ async def get_config(token: str = Depends(verify_panel_token)):
         upstream_rules = await config.get_upstream_error_rules()
         if upstream_rules is not None:
             current_config[_UPSTREAM_RULES_KEY] = upstream_rules
-        for key, codes in zip(_LEGACY_UPSTREAM_CODE_KEYS, await config.get_legacy_upstream_error_codes()):
-            if codes is not None:
-                current_config[key] = sorted(codes)
 
-        # 自动重试配置（保留原配置键名）
-        current_config["retry_429_max_retries"] = await config.get_retry_429_max_retries()
+        # 重试配置（最大重试次数使用新配置键，自动兼容旧键回退）
+        current_config["upstream_max_retries"] = await config.get_upstream_max_retries()
         current_config["retry_429_enabled"] = await config.get_retry_429_enabled()
         current_config["retry_429_interval"] = await config.get_retry_429_interval()
         # 抗截断配置
@@ -103,7 +100,10 @@ async def get_config(token: str = Depends(verify_panel_token)):
         # 合并存储系统配置（不覆盖环境变量）
         for key, value in storage_config.items():
             if key not in env_locked_keys and key not in (
-                config.PROMPT_REWRITE_KEYS | config.LEGACY_PROMPT_REWRITE_KEYS
+                config.PROMPT_REWRITE_KEYS
+                | config.LEGACY_PROMPT_REWRITE_KEYS
+                | config.UPSTREAM_MAX_RETRIES_KEYS
+                | config.LEGACY_UPSTREAM_MAX_RETRIES_KEYS
             ) and key not in (*_LEGACY_UPSTREAM_CODE_KEYS, _UPSTREAM_RULES_KEY, "auto_ban_enabled"):
                 current_config[key] = value
 
@@ -137,7 +137,14 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         new_config = dict(request.config)
         # 旧面板提交的已移除配置不再写回数据库。
         new_config.pop("free_account_priority_enabled", None)
+        for key in _LEGACY_UPSTREAM_CODE_KEYS:
+            new_config.pop(key, None)
+        if "upstream_max_retries" not in new_config and "retry_429_max_retries" in new_config:
+            new_config["upstream_max_retries"] = new_config["retry_429_max_retries"]
+        new_config.pop("retry_429_max_retries", None)
         env_locked_keys = _get_config_env_locked_keys()
+        if "upstream_max_retries" in env_locked_keys:
+            new_config.pop("upstream_max_retries", None)
         if _UPSTREAM_RULES_KEY in env_locked_keys:
             new_config.pop(_UPSTREAM_RULES_KEY, None)
 
@@ -166,21 +173,18 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         if "auto_ban_enabled" in new_config and not isinstance(new_config["auto_ban_enabled"], bool):
             raise HTTPException(status_code=400, detail="自动封禁开关必须是布尔值")
 
-        for key, label in (
-            ("auto_ban_error_codes", "自动封禁错误码"),
-            ("retry_error_codes", "自动重试错误码"),
-            ("request_log_error_codes", "详细日志错误码"),
-        ):
-            if key in new_config:
-                try:
-                    new_config[key] = config.parse_error_codes(new_config[key])
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=f"{label}无效：{exc}") from exc
+        if "request_log_error_codes" in new_config:
+            try:
+                new_config["request_log_error_codes"] = config.parse_error_codes(
+                    new_config["request_log_error_codes"]
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"详细日志错误码无效：{exc}") from exc
 
-        if "retry_429_max_retries" in new_config:
+        if "upstream_max_retries" in new_config:
             if (
-                not isinstance(new_config["retry_429_max_retries"], int)
-                or new_config["retry_429_max_retries"] < 0
+                type(new_config["upstream_max_retries"]) is not int
+                or new_config["upstream_max_retries"] < 0
             ):
                 raise HTTPException(status_code=400, detail="最大重试次数必须是大于等于0的整数")
 
@@ -319,6 +323,12 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         ):
             if key not in storage_config and key not in env_locked_keys:
                 new_config.setdefault(key, value)
+        if (
+            "upstream_max_retries" not in storage_config
+            and "retry_429_max_retries" in storage_config
+            and "upstream_max_retries" not in env_locked_keys
+        ):
+            new_config.setdefault("upstream_max_retries", await config.get_upstream_max_retries())
 
         # 直接写入数据库
         for key, value in new_config.items():

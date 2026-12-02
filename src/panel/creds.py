@@ -139,10 +139,6 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             log.warning(f"导入凭证 {email}: project_id 获取失败，使用回退值 aicode-consumers")
             project_id = "aicode-consumers"
 
-        # 导入的模型列表不授予路由能力，使用前由统一入口验证。
-        supported_models = data.get("supported_models")
-        supported_models = supported_models if isinstance(supported_models, list) else []
-
         credential_data = {
             "access_token": creds.access_token,
             "refresh_token": refresh_token,
@@ -151,16 +147,24 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             "project_id": project_id,
             "expiry": creds.expires_at.isoformat() if creds.expires_at else "",
             "tier": tier,
-            "supported_models": supported_models,
         }
 
         await add_credential(email, credential_data)
+        # 导入文件中的模型列表不可信；入库后用上游结果验证。
+        models = None
+        try:
+            models = await refresh_credential_models(email, force=True)
+        except Exception as exc:
+            log.warning(f"导入后探测模型失败: {email} ({type(exc).__name__})")
+        database = await get_database()
+        model_state = await database.get_credential_state(email)
         return {
             "status": "success",
             "email": email,
             "tier": tier,
-            "supported_models": supported_models,
-            "message": "导入成功",
+            "supported_models": model_state.get("supported_models") or [],
+            "models_checked_at": model_state.get("models_checked_at"),
+            "message": "导入成功" if models is not None else "导入成功，暂未同步模型列表",
         }
 
     except Exception as e:

@@ -11,66 +11,12 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Mapping, Optional
 
 from config import (
-    get_auto_ban_enabled,
-    get_auto_ban_error_codes,
     get_retry_429_enabled,
     get_retry_429_interval,
-    get_retry_429_max_retries,
-    get_retry_error_codes,
+    get_upstream_max_retries,
 )
 from log import log
-from src.credential_manager import record_api_call_result, set_cred_disabled
-
-
-# ==================== 错误检查与处理 ====================
-
-async def check_should_auto_ban(status_code: int) -> bool:
-    """检查是否应该触发自动封禁"""
-    return (
-        await get_auto_ban_enabled()
-        and status_code in await get_auto_ban_error_codes()
-    )
-
-
-async def handle_auto_ban(status_code: int, email: str) -> None:
-    """处理自动封禁：直接禁用凭证"""
-    if email:
-        log.warning(f"[AUTO_BAN] Status {status_code} triggers auto-ban for credential: {email}")
-        await set_cred_disabled(email, True)
-
-
-async def handle_error_with_retry(
-    status_code: int,
-    email: str,
-    retry_enabled: bool,
-    attempt: int,
-    max_retries: int,
-    retry_interval: float,
-    retry_error_codes: Optional[list[int]] = None,
-) -> bool:
-    """
-    统一处理错误和重试逻辑
-
-    自动禁用与重试分别判断；仅配置的错误码在开关和次数允许时重试。
-    等待间隔由调用方切换凭证时执行一次。
-
-    Returns:
-        bool: True表示需要继续重试，False表示不需要重试
-    """
-    # 优先检查自动封禁
-    if await check_should_auto_ban(status_code):
-        await handle_auto_ban(status_code, email)
-
-    if retry_error_codes is None:
-        retry_error_codes = await get_retry_error_codes()
-    if status_code in retry_error_codes and retry_enabled and attempt < max_retries:
-        log.info(
-            f"[RETRY] {status_code} error encountered, retrying "
-            f"(attempt {attempt + 1}/{max_retries})"
-        )
-        return True
-
-    return False
+from src.credential_manager import record_api_call_result
 
 
 # ==================== 重试配置获取 ====================
@@ -79,9 +25,8 @@ async def get_retry_config() -> Dict[str, Any]:
     """获取重试配置"""
     return {
         "retry_enabled": await get_retry_429_enabled(),
-        "max_retries": await get_retry_429_max_retries(),
+        "max_retries": await get_upstream_max_retries(),
         "retry_interval": await get_retry_429_interval(),
-        "retry_error_codes": await get_retry_error_codes(),
     }
 
 

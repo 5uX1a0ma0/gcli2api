@@ -319,9 +319,9 @@ Import/export uses a standardized JSON format: `{"refresh_token": "...", "access
 - `MODEL_REWRITE_RULES`: Rewrite rules, each `[match regex, replacement model name]` (default: empty). First match from top wins; replacements support regex backreferences (e.g. `\1`). Example: map `gpt-4o` to `gemini-2.5-pro`. Effective immediately after panel save
 
 **Performance and Stability Configuration**
-- `RETRY_429_ENABLED`: Enable 429 error automatic retry (default: true)
-- `RETRY_429_MAX_RETRIES`: Maximum retry attempts for 429 errors (default: 5)
-- `RETRY_429_INTERVAL`: Retry interval for 429 errors, in seconds (default: 1.0)
+- `RETRY_429_ENABLED`: Enable automatic error retries (default: true)
+- `UPSTREAM_MAX_RETRIES`: Maximum retries (default: 5; `0` disables retries). `RETRY_429_MAX_RETRIES` is a compatibility fallback
+- `RETRY_429_INTERVAL`: Error retry interval in seconds (default: 1)
 - `ANTI_TRUNCATION_MAX_ATTEMPTS`: Maximum retry attempts for anti-truncation (default: 3)
 
 **Network and Proxy Configuration**
@@ -331,8 +331,9 @@ Import/export uses a standardized JSON format: `{"refresh_token": "...", "access
 - `PATH_PREFIX`: When the reverse proxy preserves the path prefix (e.g. `/AGY2API`), set this so the backend strips it before routing; default: empty (no stripping)
 
 **Automation Configuration**
-- `AUTO_BAN`: Enable automatic credential banning (default: false)
-- `AUTO_BAN_ERROR_CODES`: Error codes that trigger automatic banning (default: 403)
+- `AUTO_BAN`: Allow rules to disable credentials automatically (default: true)
+- `UPSTREAM_ERROR_RULES`: Optional JSON array that replaces the built-in HTTP error rules. `[]` means no HTTP error rules
+- `AUTO_BAN_ERROR_CODES` and `RETRY_ERROR_CODES` are retired. Migrate custom behavior to [upstream error rules](model-routing.md#上游错误规则)
 
 **Logging Configuration**
 - `LOG_LEVEL`: Log level (DEBUG/INFO/WARNING/ERROR, default: INFO)

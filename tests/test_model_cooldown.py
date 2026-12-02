@@ -45,15 +45,15 @@ def cooldown_env(env, monkeypatch):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("mode", ["random", "cache", "sticky"])
-@pytest.mark.parametrize("retry_codes", [[429], []])
+@pytest.mark.parametrize("rules", [None, []])
 async def test_next_request_keeps_model_and_skips_429_account(
-    cooldown_env, stream, mode, retry_codes
+    cooldown_env, stream, mode, rules
 ):
     env = cooldown_env
     first, _ = await env.add("first", [NEW_CLAUDE, FLASH])
     second, _ = await env.add("second", [NEW_CLAUDE])
     config._config_cache.update({
-        "credential_select_mode": mode, "retry_error_codes": retry_codes,
+        "credential_select_mode": mode, "upstream_error_rules": rules,
         "retry_429_enabled": False, "auto_ban_enabled": False,
     })
     body = request_body()
@@ -89,9 +89,8 @@ async def test_retry_does_not_reuse_cooling_account_or_change_model(cooldown_env
     first, _ = await env.add("first", [NEW_CLAUDE])
     if replacement:
         await env.add("second", [NEW_CLAUDE])
-    config._config_cache.pop("retry_error_codes", None)
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
+        "retry_429_enabled": True, "upstream_max_retries": 2,
         "auto_ban_enabled": False,
     })
     error = quota_error(error_info(quotaResetDelay="2m3s"))
@@ -113,7 +112,7 @@ async def test_retry_does_not_reuse_cooling_account_or_change_model(cooldown_env
 async def test_quota_timing_records_only_for_429_even_when_retries_disabled(cooldown_env, stream, status):
     env = cooldown_env
     email, _ = await env.add("token", [NEW_CLAUDE])
-    config._config_cache.update({"retry_429_enabled": False, "retry_error_codes": [], "auto_ban_enabled": False})
+    config._config_cache.update({"retry_429_enabled": False, "auto_ban_enabled": False})
     env.upstream.outcomes["token"] = [(status, quota_error(error_info(quotaResetDelay="2h3m4.5s")))]
     started = time.time()
     result = await call_api(stream)
@@ -132,8 +131,7 @@ async def test_retry_after_header_survives_non_json_429_without_creating_cooldow
 ):
     env = cooldown_env
     email, _ = await env.add("token", [NEW_CLAUDE])
-    config._config_cache.pop("retry_error_codes", None)
-    config._config_cache.update({"retry_429_enabled": True, "retry_429_max_retries": 1})
+    config._config_cache.update({"retry_429_enabled": True, "upstream_max_retries": 1})
     calls = []
 
     async def post(url, json=None, headers=None, **kwargs):
@@ -160,8 +158,7 @@ async def test_rate_limit_retries_same_credential_without_cooldown(cooldown_env,
     env = cooldown_env
     first, _ = await env.add("first", [NEW_CLAUDE])
     await env.add("second", [NEW_CLAUDE])
-    config._config_cache.pop("retry_error_codes", None)
-    config._config_cache.update({"retry_429_enabled": True, "retry_429_max_retries": 1})
+    config._config_cache.update({"retry_429_enabled": True, "upstream_max_retries": 1})
     env.upstream.outcomes["first"] = [(429, quota_error(
         error_info("RATE_LIMIT_EXCEEDED", quotaResetDelay="5m"), retry_info("0.01s"),
     ))]
@@ -377,8 +374,8 @@ async def test_429_after_stream_content_sets_cooldown_without_replaying(cooldown
     env = cooldown_env
     email, _ = await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "retry_error_codes": [429], "auto_ban_enabled": False,
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "auto_ban_enabled": False,
     })
     first_chunk = 'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}'
     calls = []

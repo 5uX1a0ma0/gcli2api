@@ -18,7 +18,7 @@ const accounts = Array.from({ length: 12 }, (_, index) => ({
 }));
 const settings = {
   auto_ban_enabled: true, credential_select_mode: "cache",
-  auto_ban_error_codes: [403], retry_error_codes: [400, 403, 429, 500, 503],
+  upstream_max_retries: 5, retry_429_enabled: true, retry_429_interval: 1,
   request_log_error_codes: [400], request_log_enabled: true,
   prompt_rewrite_enabled: false, prompt_rewrite_use_default_keywords: true,
   prompt_rewrite_cloak_enabled: false,
@@ -317,9 +317,17 @@ try {
     await listReady();
   }
 
-  // All error-code fields preserve invalid drafts, block save, and normalize valid input.
+  // Retry controls share one card; request log codes are still independent.
   await viewport(1440, 1000); await click("配置管理");
-  await waitFor(() => evaluate("!!document.getElementById('retry_error_codes')"), "retry code setting");
+  await waitFor(() => evaluate("!!document.getElementById('upstream_max_retries')"), "upstream retry limit");
+  assert.equal(await evaluate(`(() => {
+    const card = document.getElementById('upstream_error_rules').closest('.card');
+    return card.querySelector('h3').textContent === '上游错误处理' &&
+      ['upstream_max_retries', 'retry_429_enabled', 'retry_429_interval', 'auto_ban_enabled']
+        .every((key) => card.contains(document.getElementById(key))) &&
+      ['auto_ban_error_codes', 'retry_error_codes', 'retry_429_max_retries']
+        .every((key) => !document.querySelector('label[for="' + key + '"]'));
+  })()`), true);
   const inputValue = async (id, value) => {
     await evaluate(`(()=>{const input=document.getElementById(${JSON.stringify(id)});input.focus();
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});
@@ -327,47 +335,36 @@ try {
     await waitFor(() => evaluate(`document.getElementById(${JSON.stringify(id)}).value===${JSON.stringify(value)}`), "input draft");
   };
   const saveCount = saves.length;
-  for (const id of ["auto_ban_error_codes", "retry_error_codes", "request_log_error_codes"]) {
-    await inputValue(id, "[403, 429");
-    assert.equal(await evaluate(`document.getElementById(${JSON.stringify(id)}).getAttribute('aria-invalid')`), "true");
+  for (const value of ["-1", "1.5", ""]) {
+    await inputValue("upstream_max_retries", value);
+    assert.equal(await evaluate("document.getElementById('upstream_max_retries').getAttribute('aria-invalid')"), "true");
     assert.equal(await evaluate(`${button("保存配置")}.disabled`), true);
-    await evaluate(`document.getElementById(${JSON.stringify(id)}).blur()`);
-    assert.equal(await evaluate(`document.getElementById(${JSON.stringify(id)}).value`), "[403, 429");
   }
-  await capture("desktop-code-errors", false, "#request_log_error_codes");
-  assert.equal(saves.length, saveCount);
-  await inputValue("auto_ban_error_codes", "403,400,403");
-  await inputValue("retry_error_codes", "403,");
-  assert.equal(await evaluate("document.getElementById('retry_error_codes').value"), "403,");
-  await inputValue("retry_error_codes", "[502,429,502]");
-  await inputValue("request_log_error_codes", "400oops,429");
+  await inputValue("upstream_max_retries", "0");
+  await inputValue("request_log_error_codes", "[403, 429");
   assert.equal(await evaluate("document.getElementById('request_log_error_codes').getAttribute('aria-invalid')"), "true");
+  assert.equal(await evaluate(`${button("保存配置")}.disabled`), true);
+  await evaluate("document.getElementById('request_log_error_codes').blur()");
+  assert.equal(await evaluate("document.getElementById('request_log_error_codes').value"), "[403, 429");
+  assert.equal(saves.length, saveCount);
+  await capture("desktop-code-errors", false, "#request_log_error_codes");
   await viewport(390, 844, true); await capture("mobile-code-error", false, "#request_log_error_codes");
   assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true);
-  await inputValue("request_log_error_codes", "[429,400]");
+  await inputValue("request_log_error_codes", "[429,400,429]");
   assert.equal(await evaluate(`${button("保存配置")}.disabled`), false);
-  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "normalized codes saved");
-  assert.deepEqual(saves.at(-1).auto_ban_error_codes, [400, 403]);
-  assert.deepEqual(saves.at(-1).retry_error_codes, [429, 502]);
+  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "retry limit and log codes saved");
+  assert.equal(saves.at(-1).upstream_max_retries, 0);
   assert.deepEqual(saves.at(-1).request_log_error_codes, [400, 429]);
   assert.equal(Object.hasOwn(saves.at(-1), "upstream_error_rules"), false);
   await click("关闭");
-  assert.equal(await evaluate("document.getElementById('retry_error_codes').value"), "429, 502");
-  await capture("mobile-codes-valid", false, "#retry_error_codes");
-  await inputValue("retry_error_codes", "[]");
-  assert(await hasText("空列表，不按状态码自动重试"));
-  await inputValue("request_log_error_codes", "");
-  assert(await hasText("留空使用默认错误码 400"));
-  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "empty codes saved");
-  assert.deepEqual(saves.at(-1).retry_error_codes, []);
-  await click("关闭");
-  envLocked = ["retry_error_codes"];
+  assert.equal(await evaluate("document.getElementById('upstream_max_retries').value"), "0");
+  await capture("mobile-upstream-retry-limit", false, "#upstream_max_retries");
+  envLocked = ["upstream_max_retries"];
   await click("刷新配置");
-  await waitFor(() => hasText("该配置已被环境变量锁定"), "environment locked codes");
-  assert.equal(await evaluate("document.getElementById('retry_error_codes') == null"), true);
-  assert(await hasText("该配置已被环境变量锁定"));
+  await waitFor(() => hasText("该配置已被环境变量锁定"), "environment locked retry limit");
+  assert.equal(await evaluate("document.getElementById('upstream_max_retries') == null"), true);
   envLocked = []; await click("刷新配置");
-  await waitFor(() => evaluate("!!document.getElementById('retry_error_codes')"), "unlocked codes");
+  await waitFor(() => evaluate("!!document.getElementById('upstream_max_retries')"), "unlocked retry limit");
 
   assert(await hasText("内置规则") && await hasText("QUOTA_EXHAUSTED"));
   await click("自定义规则"); await click("新增上游错误规则");
@@ -385,7 +382,7 @@ try {
   await click("恢复默认规则"); await click("保存配置");
   await waitFor(() => hasText("配置保存成功"), "upstream defaults restored");
   assert.equal(saves.at(-1).upstream_error_rules, null);
-  assert.deepEqual(settings.retry_error_codes, []);
+  assert.equal(settings.upstream_max_retries, 0);
   await click("关闭");
   envLocked = ["upstream_error_rules"]; settings.upstream_error_rules = upstreamPreset;
   await click("刷新配置");
@@ -531,7 +528,7 @@ try {
      configSaves: saves.length, modelRefreshes: modelChecks.length, modelPeak, deduplicationRequests: dedupRequests.length,
      credentialDiagnostics: diagnostics.length, captures,
     states: ["model list", "model empty", "model failure", "model refresh", "model long names", "removed Paid UI", "model selection setting", "model batch stop", "model batch partial failure", "selected", "running", "partial failure", "stopped", "unmount", "saved setting", "keyboard", "mobile", "landscape", "reduced motion", "empty",
-       "invalid code drafts", "normalized code save", "empty codes", "environment lock", "upstream rule defaults", "custom upstream rules", "restore upstream rules", "locked upstream rules", "credential diagnostic outcomes",
+       "invalid log codes", "normalized log code save", "unified upstream card", "invalid retry limit", "zero retries", "locked retry limit", "upstream rule defaults", "custom upstream rules", "restore upstream rules", "locked upstream rules", "credential diagnostic outcomes",
       "identity migration", "identity mapping edit", "identity empty replacement", "identity invalid name", "identity duplicate names",
       "identity save", "identity saved scroll position", "identity empty rules", "identity defaults off", "identity defaults on", "identity cloak independent", "identity environment lock",
       "selected deduplication", "changed selection", "all deduplication", "dedup preview", "conflict", "scan cancellation", "scan error", "no duplicates", "cleanup"] };

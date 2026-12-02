@@ -89,15 +89,8 @@ const CONFIG_GROUPS = [
     fields: [
       { key: "upstream_error_rules", label: "上游错误规则", type: "upstream_rules" },
       { key: "auto_ban_enabled", label: "启用自动封禁", type: "bool", note: "总开关：关闭时不会自动禁用凭证。" },
-      { key: "auto_ban_error_codes", label: "旧版自动封禁错误码", type: "error_codes", placeholder: "403, 401 或 [403, 401]", emptyHint: "格式有效：空列表，不按状态码自动禁用凭证", note: "仅在未启用自定义规则时覆盖内置生成阶段的封禁规则。使用英文逗号或数组，旧格式范围 100–599。" },
-    ],
-  },
-  {
-    title: "重试配置",
-    fields: [
       { key: "retry_429_enabled", label: "启用错误重试", type: "bool", note: "重试总开关，与自动封禁开关独立。" },
-      { key: "retry_error_codes", label: "旧版自动重试错误码", type: "error_codes", placeholder: "429, 503 或 [429, 503]", emptyHint: "格式有效：空列表，不按状态码自动重试", note: "仅在未启用自定义规则时覆盖内置生成阶段的重试规则。使用英文逗号或数组，旧格式范围 100–599。" },
-      { key: "retry_429_max_retries", label: "最大重试次数", type: "number", note: "遇到错误时的最大重试次数" },
+      { key: "upstream_max_retries", label: "最大重试次数", type: "number", min: 0, step: 1 },
       { key: "retry_429_interval", label: "重试间隔（秒）", type: "number", note: "两次重试间的等待秒数，允许 0（立即重试），范围 0-3600" },
     ],
   },
@@ -185,7 +178,6 @@ const CONFIG_GROUPS = [
 
 const ERROR_CODE_FIELDS = CONFIG_GROUPS.flatMap((group) => group.fields)
   .filter((field) => field.type === "error_codes");
-const LEGACY_POLICY_KEYS = ["auto_ban_error_codes", "retry_error_codes"];
 const UPSTREAM_STAGES = { generation: "生成", discovery: "模型发现", oauth: "OAuth" };
 const UPSTREAM_ACTIONS = {
   return: "返回错误", retry: "重试", switch: "切换凭证",
@@ -204,7 +196,7 @@ function validateUpstreamDraft(rules) {
   });
 }
 
-function UpstreamRulesField({ rules, preset, onChange, locked, hasLegacy, pendingDefault, errors }) {
+function UpstreamRulesField({ rules, preset, onChange, locked, pendingDefault, errors }) {
   const usingPreset = rules == null;
   const displayedRules = rules ?? preset;
   const canEdit = !usingPreset && !locked;
@@ -216,7 +208,6 @@ function UpstreamRulesField({ rules, preset, onChange, locked, hasLegacy, pendin
       <div className="flex flex-wrap items-center gap-2">
         <p role="status" className="mr-auto text-sm text-gray-300">
           {usingPreset ? (pendingDefault ? "保存后恢复内置规则" : "内置规则") : "自定义规则"}
-          {usingPreset && hasLegacy && "（旧版错误码覆盖生成阶段的对应规则）"}
           {locked && " · 已由环境变量锁定"}
         </p>
         {!locked && (usingPreset ? (
@@ -271,7 +262,6 @@ function UpstreamRulesField({ rules, preset, onChange, locked, hasLegacy, pendin
           <Plus size={14} /> 新增上游错误规则
         </button>
       )}
-      <p className="text-xs text-gray-400">匹配具体原因的规则优先；自定义规则生效时不使用旧版错误码。恢复默认规则不会改动旧版错误码。</p>
     </div>
   );
 }
@@ -281,7 +271,6 @@ export default function Config() {
   const [envLocked, setEnvLocked] = useState([]);
   const [upstreamRuleDefaults, setUpstreamRuleDefaults] = useState([]);
   const [upstreamRulesChange, setUpstreamRulesChange] = useState(undefined);
-  const [editedLegacyKeys, setEditedLegacyKeys] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
@@ -294,6 +283,9 @@ export default function Config() {
   const invalidPromptRules = !envLocked.includes("prompt_rewrite_rules") && !promptRuleValidation.valid;
   const upstreamRuleErrors = Array.isArray(upstreamRulesChange) ? validateUpstreamDraft(upstreamRulesChange) : [];
   const invalidUpstreamRules = upstreamRuleErrors.some(Boolean);
+  const maxRetries = config.upstream_max_retries;
+  const invalidMaxRetries = !envLocked.includes("upstream_max_retries") &&
+    (!Number.isSafeInteger(maxRetries) || maxRetries < 0);
 
   useEffect(() => {
     loadConfig();
@@ -307,7 +299,6 @@ export default function Config() {
       setEnvLocked(res.data.env_locked || []);
       setUpstreamRuleDefaults(res.data.upstream_error_rule_defaults || []);
       setUpstreamRulesChange(undefined);
-      setEditedLegacyKeys(new Set());
       if (!silent) setMessage(null);
     } catch (err) {
       setMessage({ type: "error", text: err.response?.data?.detail || "加载配置失败" });
@@ -325,16 +316,13 @@ export default function Config() {
       setMessage({ type: "error", text: promptRuleValidation.error });
       return;
     }
-    if (invalidUpstreamRules) return;
+    if (invalidUpstreamRules || invalidMaxRetries) return;
     const payload = { ...config };
     delete payload.upstream_error_rules;
     if (!envLocked.includes("upstream_error_rules") && upstreamRulesChange !== undefined) {
       payload.upstream_error_rules = upstreamRulesChange?.map(({ stage, status, reason, action }) => ({
         stage, status: Number(status), action, ...(reason?.trim() ? { reason: reason.trim() } : {}),
       })) ?? null;
-    }
-    for (const key of LEGACY_POLICY_KEYS) {
-      if (!editedLegacyKeys.has(key) || envLocked.includes(key)) delete payload[key];
     }
     // 旧别名只供兼容读取，面板始终保存新字段。
     delete payload.sensitive_words_enabled;
@@ -361,10 +349,7 @@ export default function Config() {
   };
 
   const setField = (key, value) => {
-    const isLegacy = LEGACY_POLICY_KEYS.includes(key);
-    if (isLegacy && typeof value === "string") setEditedLegacyKeys((prev) => new Set(prev).add(key));
-    // ErrorCodesField normalizes on blur even if the text was never edited.
-    setConfig((prev) => isLegacy && Array.isArray(value) && !(key in prev) ? prev : { ...prev, [key]: value });
+    setConfig((prev) => ({ ...prev, [key]: value }));
   };
 
   // 一键镜像/官方端点（墙内访问 Google 官方端点的反代方案）
@@ -411,7 +396,6 @@ export default function Config() {
           preset={upstreamRuleDefaults}
           onChange={setUpstreamRulesChange}
           locked={isLocked}
-          hasLegacy={LEGACY_POLICY_KEYS.some((key) => key in config)}
           pendingDefault={upstreamRulesChange === null}
           errors={upstreamRuleErrors}
         />
@@ -480,7 +464,7 @@ export default function Config() {
           value={value}
           onChange={(v) => setField(field.key, v)}
           placeholder={field.placeholder}
-          emptyHint={LEGACY_POLICY_KEYS.includes(field.key) && !(field.key in config) ? "未配置：使用内置规则" : field.emptyHint}
+          emptyHint={field.emptyHint}
         />
       );
     }
@@ -588,12 +572,17 @@ export default function Config() {
 
     return (
       <input
+        id={field.key}
         type={field.type}
+        min={field.min}
+        step={field.step}
+        aria-invalid={field.key === "upstream_max_retries" && invalidMaxRetries ? true : undefined}
         value={value}
         onChange={(e) =>
           setField(
             field.key,
-            field.type === "number" ? Number(e.target.value) : e.target.value
+            field.type === "number" && (field.key !== "upstream_max_retries" || e.target.value !== "")
+              ? Number(e.target.value) : e.target.value
           )
         }
         placeholder={field.placeholder}
@@ -617,7 +606,7 @@ export default function Config() {
         </button>
         <button
           onClick={saveConfig}
-          disabled={saving || loading || invalidCodeFields.length > 0 || invalidPromptRules || invalidUpstreamRules}
+          disabled={saving || loading || invalidCodeFields.length > 0 || invalidPromptRules || invalidUpstreamRules || invalidMaxRetries}
           className="btn btn-primary text-sm flex items-center gap-1.5 disabled:opacity-50"
         >
           {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
@@ -636,6 +625,9 @@ export default function Config() {
         )}
         {!loading && invalidUpstreamRules && (
           <p className="mt-2 text-xs text-red-300" role="status">上游错误规则格式无效，修正后才能保存。</p>
+        )}
+        {!loading && invalidMaxRetries && (
+          <p className="mt-2 text-xs text-red-300" role="status">最大重试次数必须是非负整数。</p>
         )}
       </div>
 

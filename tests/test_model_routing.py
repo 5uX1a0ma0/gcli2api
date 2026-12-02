@@ -85,11 +85,9 @@ async def env(monkeypatch, tmp_path):
         "antigravity_api_url": "https://antigravity.test",
         "credential_select_mode": "random",
         "retry_429_enabled": False,
-        "retry_429_max_retries": 0,
+        "upstream_max_retries": 0,
         "retry_429_interval": 0,
         "auto_ban_enabled": True,
-        "auto_ban_error_codes": [400],
-        "retry_error_codes": [400, 403, 429, 500, 503],
     })
     monkeypatch.setattr(manager.random, "shuffle", lambda candidates: None)
     database = storage.Database()
@@ -127,6 +125,10 @@ async def env(monkeypatch, tmp_path):
     await database.close()
     manager._reset_sticky()
     session_cache._memory_store.clear()
+
+
+def generation_rule(status, action):
+    return {"stage": "generation", "status": status, "action": action}
 
 
 def request_body(model=NEW_CLAUDE):
@@ -263,24 +265,22 @@ async def test_successful_empty_list_and_missing_model_are_not_selected(env):
     assert env.upstream.generated == []
 
 
-async def test_cache_expires_recovers_and_retains_stale_result_on_failure(env, monkeypatch):
+async def test_capability_persists_until_successful_manual_refresh(env):
     email, data = await env.add("token", [OLD_CLAUDE])
     assert await manager.get_credential_model_ids(email, data) == {OLD_CLAUDE}
     env.upstream.models["token"] = {NEW_CLAUDE: {}}
+    await env.db.update_credential_state(email, {"models_checked_at": time.time() - 86400})
     assert await manager.get_credential_model_ids(email, data) == {OLD_CLAUDE}
-    await env.db.update_credential_state(email, {"models_checked_at": time.time() - 301})
+    assert len(env.upstream.probes) == 1
+    assert await api.refresh_credential_models(email) == [NEW_CLAUDE]
     assert await manager.get_credential_model_ids(email, data) == {NEW_CLAUDE}
     env.upstream.models["token"] = None
-    await env.db.update_credential_state(email, {"models_checked_at": time.time() - 301})
-    assert await manager.get_credential_model_ids(email, data) == {NEW_CLAUDE}
+    assert await api.refresh_credential_models(email) is None
     assert await manager.get_credential_model_ids(email, data) == {NEW_CLAUDE}
     assert len(env.upstream.probes) == 3
-    env.upstream.models["token"] = {GEMINI4: {}}
-    await env.db.update_credential_state(email, {"models_retry_after": time.time() - 1})
-    assert await manager.get_credential_model_ids(email, data) == {GEMINI4}
 
 
-@pytest.mark.parametrize("field", ["access_token", "project_id", "api_url"])
+@pytest.mark.parametrize("field", ["refresh_token", "project_id", "api_url"])
 async def test_changed_credential_or_endpoint_invalidates_cache(env, field):
     email, data = await env.add("old", [OLD_CLAUDE])
     assert await manager.get_credential_model_ids(email, data) == {OLD_CLAUDE}
@@ -493,7 +493,7 @@ async def test_alias_uses_normalized_upstream_id_for_eligibility(env, alias):
 async def test_bare_404_returns_original_and_does_not_poison_capability(env, stream, mode):
     first, _ = await env.add("first", [NEW_CLAUDE, FLASH])
     await env.add("second", [NEW_CLAUDE])
-    config._config_cache.update(credential_select_mode=mode, retry_429_enabled=True, retry_429_max_retries=2)
+    config._config_cache.update(credential_select_mode=mode, retry_429_enabled=True, upstream_max_retries=2)
     manager._sticky_email = first
     await session_cache.set_session_binding(api._derive_session_key(NEW_CLAUDE, request_body()), first)
     env.upstream.outcomes["first"] = [(404, NOT_FOUND_ERROR)]
@@ -512,9 +512,7 @@ async def test_bare_404_returns_original_and_does_not_poison_capability(env, str
 async def test_default_or_custom_disable_and_switch(env, stream, status):
     first, _ = await env.add("first", [NEW_CLAUDE])
     await env.add("second", [NEW_CLAUDE])
-    config._config_cache.pop("auto_ban_error_codes", None)
-    config._config_cache.pop("retry_error_codes", None)
-    config._config_cache.update(retry_429_enabled=True, retry_429_max_retries=1)
+    config._config_cache.update(retry_429_enabled=True, upstream_max_retries=1)
     if status not in (401, 403):
         config._config_cache["upstream_error_rules"] = [
             {"stage": "generation", "status": status, "action": "disable_and_switch"},
@@ -547,7 +545,7 @@ async def test_400_returns_original_error_when_retry_is_disabled(env, stream, me
 @pytest.mark.parametrize("succeed", [False, True])
 async def test_existing_service_error_retry_budget_remains_bounded(env, stream, succeed):
     await env.add("token", [NEW_CLAUDE])
-    config._config_cache.update({"retry_429_enabled": True, "retry_429_max_retries": 2})
+    config._config_cache.update({"retry_429_enabled": True, "upstream_max_retries": 2})
     env.upstream.outcomes["token"] = [
         (503, "unavailable"), (503, "unavailable"),
         (200, "ok") if succeed else (503, "unavailable"),
@@ -588,14 +586,14 @@ async def test_export_import_reuses_token_and_preserves_models_and_model_disable
     result = await panel._import_single_credential(exported)
     assert result["status"] == "success"
     refresh.assert_not_awaited()
-    assert (await env.db.get_credential_state(email))["models_checked_at"] == before_state["models_checked_at"]
+    assert result["models_checked_at"] > before_state["models_checked_at"]
     stored = await env.db.get_credential(email)
     assert stored["access_token"] == data["access_token"]
     assert stored["expiry"] == data["expiry"]
     after_state = await env.db.get_credential_state(email)
     assert after_state["supported_models"] == before_state["supported_models"]
     assert await env.db.get_disabled_model_ids(email) == {NEW_CLAUDE}
-    assert len(env.upstream.probes) == 1 and not env.upstream.generated
+    assert len(env.upstream.probes) == 2 and not env.upstream.generated
 
 
 @pytest.mark.parametrize("mode", ["random", "cache", "sticky"])
@@ -734,7 +732,8 @@ async def test_rejected_request_retries_with_another_credential_without_auto_ban
     await env.add("second", [NEW_CLAUDE])
     config._config_cache.update({
         "credential_select_mode": mode, "retry_429_enabled": True,
-        "retry_429_max_retries": 2, "auto_ban_enabled": False,
+        "upstream_max_retries": 2, "auto_ban_enabled": False,
+        "upstream_error_rules": [generation_rule(status, "switch")],
     })
     monkeypatch.setattr(storage.random, "choice", lambda candidates: candidates[0])
     body = request_body()
@@ -755,8 +754,8 @@ async def test_rejected_request_retries_with_another_credential_without_auto_ban
 async def test_400_retry_is_bounded_and_can_reuse_the_only_available_credential(env, stream, succeed):
     email, _ = await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "auto_ban_error_codes": [403],
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "upstream_error_rules": [generation_rule(400, "retry")],
     })
     env.upstream.outcomes["token"] = [(400, "bad request")] * 2 + [
         (200, "ok") if succeed else (400, "final error"),
@@ -778,8 +777,8 @@ async def test_400_retry_is_bounded_and_can_reuse_the_only_available_credential(
 async def test_rejected_request_keeps_configured_auto_ban_and_original_error(env, stream, status):
     email, _ = await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "auto_ban_enabled": True, "auto_ban_error_codes": [status],
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "auto_ban_enabled": True, "upstream_error_rules": [generation_rule(status, "disable")],
     })
     env.upstream.outcomes["token"] = [(status, "credential rejected")]
     result = await call_api(stream)
@@ -795,7 +794,7 @@ async def test_400_retry_switches_to_another_credential_supporting_same_model(en
     await env.add("modern", [NEW_CLAUDE, FLASH])
     config._config_cache.update({
         "retry_429_enabled": True,
-        "retry_429_max_retries": 1, "auto_ban_error_codes": [403],
+        "upstream_max_retries": 1, "upstream_error_rules": [generation_rule(400, "switch")],
     })
     monkeypatch.setattr(storage.random, "choice", lambda candidates: candidates[0])
     env.upstream.outcomes["free"] = [(400, "invalid thought signature")]
@@ -807,12 +806,12 @@ async def test_400_retry_switches_to_another_credential_supporting_same_model(en
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status", [401, 408, 500, 502, 504])
-async def test_custom_retry_codes_drive_both_request_paths(env, monkeypatch, stream, status):
+async def test_custom_switch_rules_drive_both_request_paths(env, monkeypatch, stream, status):
     first, _ = await env.add("first", [NEW_CLAUDE])
     await env.add("second", [NEW_CLAUDE])
     config._config_cache.update({
         "credential_select_mode": "sticky", "retry_429_enabled": True,
-        "retry_429_max_retries": 1, "retry_error_codes": [status], "auto_ban_enabled": False,
+        "upstream_max_retries": 1, "upstream_error_rules": [generation_rule(status, "switch")], "auto_ban_enabled": False,
     })
     manager._sticky_email = first
     monkeypatch.setattr(storage.random, "choice", lambda candidates: candidates[0])
@@ -829,8 +828,8 @@ async def test_custom_retry_codes_drive_both_request_paths(env, monkeypatch, str
 async def test_unlisted_http_errors_are_returned_without_retry(env, stream, status):
     await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "retry_error_codes": [429], "auto_ban_enabled": False,
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "upstream_error_rules": [generation_rule(429, "retry")], "auto_ban_enabled": False,
     })
     env.upstream.outcomes["token"] = [(status, "original error")]
     result = await call_api(stream)
@@ -840,20 +839,20 @@ async def test_unlisted_http_errors_are_returned_without_retry(env, stream, stat
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("retry_codes", [[429], [401]])
-async def test_custom_auto_ban_does_not_override_retry_codes(env, monkeypatch, stream, retry_codes):
+@pytest.mark.parametrize("switch", [False, True])
+async def test_custom_disable_can_be_combined_with_switch(env, monkeypatch, stream, switch):
     first, _ = await env.add("first", [NEW_CLAUDE])
     await env.add("second", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "retry_error_codes": retry_codes, "auto_ban_enabled": True,
-        "auto_ban_error_codes": [401],
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "auto_ban_enabled": True,
+        "upstream_error_rules": [generation_rule(401, "disable_and_switch" if switch else "disable")],
     })
     monkeypatch.setattr(storage.random, "choice", lambda candidates: candidates[0])
     env.upstream.outcomes["first"] = [(401, "unauthorized")]
     result = await call_api(stream)
     assert (await env.db.get_credential_state(first))["disabled"] is True
-    if 401 in retry_codes:
+    if switch:
         assert isinstance(result, list) if stream else result.status_code == 200
         assert [token for token, _ in env.upstream.generated] == ["first", "second"]
     else:
@@ -862,11 +861,11 @@ async def test_custom_auto_ban_does_not_override_retry_codes(env, monkeypatch, s
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_retry_switch_blocks_custom_codes_even_with_nonzero_limit(env, stream):
+async def test_retry_toggle_blocks_rule_even_with_nonzero_limit(env, stream):
     await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": False, "retry_429_max_retries": 2,
-        "retry_error_codes": [502], "auto_ban_enabled": False,
+        "retry_429_enabled": False, "upstream_max_retries": 2,
+        "upstream_error_rules": [generation_rule(502, "retry")], "auto_ban_enabled": False,
     })
     env.upstream.outcomes["token"] = [(502, "bad gateway")]
     result = await call_api(stream)
@@ -877,8 +876,8 @@ async def test_retry_switch_blocks_custom_codes_even_with_nonzero_limit(env, str
 async def test_retry_error_interval_is_applied_once_per_attempt(env, monkeypatch, stream):
     await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 1,
-        "retry_429_interval": 0.25, "retry_error_codes": [503], "auto_ban_enabled": False,
+        "retry_429_enabled": True, "upstream_max_retries": 1,
+        "retry_429_interval": 0.25, "auto_ban_enabled": False,
     })
     original_sleep = asyncio.sleep
     delays = []
@@ -896,14 +895,14 @@ async def test_retry_error_interval_is_applied_once_per_attempt(env, monkeypatch
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("kind", ["empty", "exception"])
-@pytest.mark.parametrize("codes", [[], [500]])
-async def test_empty_responses_and_connection_errors_obey_retry_codes(
-    env, monkeypatch, stream, kind, codes
+@pytest.mark.parametrize("limit", [0, 1])
+async def test_local_failures_use_budget_even_without_http_rules(
+    env, monkeypatch, stream, kind, limit
 ):
     await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 1,
-        "retry_error_codes": codes, "auto_ban_enabled": False,
+        "retry_429_enabled": True, "upstream_max_retries": limit,
+        "upstream_error_rules": [], "auto_ban_enabled": False,
     })
     calls = 0
     success = {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
@@ -931,7 +930,7 @@ async def test_empty_responses_and_connection_errors_obey_retry_codes(
     monkeypatch.setattr(api, "post_async", post)
     monkeypatch.setattr(api, "stream_post_async", stream_post)
     result = await call_api(stream)
-    if 500 in codes:
+    if limit:
         assert isinstance(result, list) if stream else result.status_code == 200
         assert calls == 2
     else:
@@ -941,8 +940,8 @@ async def test_empty_responses_and_connection_errors_obey_retry_codes(
 async def test_interrupted_stream_does_not_replay_already_emitted_content(env, monkeypatch):
     await env.add("token", [NEW_CLAUDE])
     config._config_cache.update({
-        "retry_429_enabled": True, "retry_429_max_retries": 2,
-        "retry_error_codes": [500], "auto_ban_enabled": False,
+        "retry_429_enabled": True, "upstream_max_retries": 2,
+        "auto_ban_enabled": False,
     })
     calls = 0
     first_chunk = 'data: {"candidates":[{"content":{"parts":[{"text":"first"}]}}]}'

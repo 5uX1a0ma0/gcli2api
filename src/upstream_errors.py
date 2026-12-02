@@ -101,7 +101,7 @@ def parse_upstream_failure(stage: str, status: int, body: str | bytes | dict,
 @dataclass(frozen=True)
 class ErrorAction:
     disable: bool = False
-    retry: str | None = None  # same, switch, or legacy (prefer switch, permit same)
+    retry: str | None = None  # same or switch
 
 
 _ACTIONS = {
@@ -115,25 +115,21 @@ _ACTIONS = {
 class ErrorPolicy:
     rules: tuple[dict, ...]
     auto_ban: bool
-    legacy_disable: set[int] | None = None
-    legacy_retry: set[int] | None = None
 
     @classmethod
     async def load(cls):
         rules = await config.get_upstream_error_rules()
         enabled = await config.get_auto_ban_enabled()
-        if rules is not None:
-            return cls(tuple(rules), enabled)
-        disabled, retries = await config.get_legacy_upstream_error_codes()
-        return cls(tuple(config.DEFAULT_UPSTREAM_ERROR_RULES), enabled, disabled, retries)
+        effective = config.DEFAULT_UPSTREAM_ERROR_RULES if rules is None else rules
+        return cls(tuple(effective), enabled)
 
     def action(self, stage: str, failure: UpstreamFailure) -> ErrorAction:
-        return self._action(stage, failure, self._matching_rule(stage, failure) or "return")
+        return self._action(self._matching_rule(stage, failure) or "return")
 
     def matched_action(self, stage: str, failure: UpstreamFailure) -> ErrorAction | None:
         """Distinguish an explicit return rule from a status with no matching rule."""
         rule = self._matching_rule(stage, failure)
-        return self._action(stage, failure, rule) if rule is not None else None
+        return self._action(rule) if rule is not None else None
 
     def _matching_rule(self, stage: str, failure: UpstreamFailure) -> str | None:
         default = None
@@ -147,21 +143,6 @@ class ErrorPolicy:
                 default = rule["action"]
         return default
 
-    def _action(self, stage: str, failure: UpstreamFailure, rule: str) -> ErrorAction:
+    def _action(self, rule: str) -> ErrorAction:
         action = _ACTIONS[rule]
-        disable, retry = action.disable, action.retry
-        if stage == "generation":
-            if self.legacy_disable is not None:
-                disable = failure.status in self.legacy_disable
-                if action.disable and not disable:
-                    retry = None
-            if self.legacy_retry is not None:
-                retry = "legacy" if failure.status in self.legacy_retry else None
-                if disable and retry == "legacy":
-                    retry = "switch"
-        return ErrorAction(disable and self.auto_ban, retry)
-
-    @property
-    def retry_transport_failure(self) -> bool:
-        # Local failures never trigger upstream credential actions.
-        return self.legacy_retry is None or 500 in self.legacy_retry
+        return ErrorAction(action.disable and self.auto_ban, action.retry)

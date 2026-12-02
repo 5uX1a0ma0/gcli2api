@@ -268,15 +268,14 @@ HTTP 状态码不再推断临时或永久模型禁用。生成 404 默认原样�
 
 **性能和稳定性配置**
 - `RETRY_429_ENABLED`: 启用错误自动重试（默认：true）
-- `RETRY_ERROR_CODES`: 可选旧版兼容配置；未启用自定义规则时，显式设置只覆盖生成阶段的重试策略。不设置则使用内置规则；`[]` 表示关闭旧版状态码匹配
-- `RETRY_429_MAX_RETRIES`: 最大重试次数（默认：5）
+- `UPSTREAM_MAX_RETRIES`: 最大重试次数（默认：5，`0` 表示不重试）。`RETRY_429_MAX_RETRIES` 仅作为旧环境变量回退
 - `RETRY_429_INTERVAL`: 重试间隔，秒（默认：1）
 - `ANTI_TRUNCATION_MAX_ATTEMPTS`: 抗截断最大重试次数（默认：3）
 
 **自动化配置**
 - `AUTO_BAN`: 启用规则中的凭证自动禁用动作（默认：true）；不关闭重试或配额冷却
-- `UPSTREAM_ERROR_RULES`: 可选 JSON 规则数组，完整替换内置规则及旧版状态码覆盖；`[]` 显式不配置 HTTP 错误规则
-- `AUTO_BAN_ERROR_CODES`: 可选旧版兼容配置；未启用自定义规则时，显式设置只覆盖生成阶段的自动禁用；不设置则使用内置规则
+- `UPSTREAM_ERROR_RULES`: 可选 JSON 规则数组，完整替换内置规则；`[]` 表示不配置 HTTP 错误规则
+- `AUTO_BAN_ERROR_CODES` 和 `RETRY_ERROR_CODES` 已下线，不再生效。升级前若用它们覆盖过策略，请改为[自定义上游错误规则](docs/model-routing.md#上游错误规则)
 
 **响应行为配置**
 - `RETURN_THOUGHTS_TO_FRONTEND`: 返回思维链到前端（默认：true）

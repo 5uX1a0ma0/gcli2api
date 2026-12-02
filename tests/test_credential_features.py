@@ -14,13 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.dml import Delete
 
 import config
-from src.api import utils as api_utils
 from src.error_codes import parse_error_codes
 from src.panel import config_routes, credential_deduplication as dedup, creds
 from src.storage import database as storage
-
-
-CODE_KEYS = ("auto_ban_error_codes", "retry_error_codes", "request_log_error_codes")
 
 
 @pytest.fixture
@@ -123,9 +119,9 @@ def test_error_codes_reject_partial_or_non_integer_values(value):
         parse_error_codes(value)
 
 
-@pytest.mark.parametrize("key", CODE_KEYS)
 @pytest.mark.parametrize("value", ["429,403,429", "[429,403,429]", [429, 403, 429]])
-async def test_config_save_normalizes_every_code_field(feature_env, key, value):
+async def test_config_save_normalizes_log_error_codes(feature_env, value):
+    key = "request_log_error_codes"
     response = await feature_env.client.post("/config/save", json={"config": {key: value}})
     assert response.status_code == 200
     assert response.json()["saved_config"][key] == [403, 429]
@@ -134,9 +130,9 @@ async def test_config_save_normalizes_every_code_field(feature_env, key, value):
     assert response.json()["config"][key] == [403, 429]
 
 
-@pytest.mark.parametrize("key", CODE_KEYS)
 @pytest.mark.parametrize("value", ["403oops,429", "[403,429", [True, 403], [600]])
-async def test_invalid_code_field_rejects_entire_config_save(feature_env, key, value):
+async def test_invalid_log_codes_reject_entire_config_save(feature_env, value):
+    key = "request_log_error_codes"
     before = await feature_env.db.get_all_config()
     response = await feature_env.client.post("/config/save", json={
         "config": {"host": "new-host", key: value},
@@ -147,8 +143,6 @@ async def test_invalid_code_field_rejects_entire_config_save(feature_env, key, v
 
 
 @pytest.mark.parametrize("key, env_var, getter, default", [
-    ("auto_ban_error_codes", "AUTO_BAN_ERROR_CODES", config.get_auto_ban_error_codes, [403]),
-    ("retry_error_codes", "RETRY_ERROR_CODES", config.get_retry_error_codes, [400, 403, 429, 500, 503]),
     ("request_log_error_codes", "REQUEST_LOG_ERROR_CODES", config.get_request_log_error_codes, [400]),
 ])
 async def test_code_getters_environment_priority_and_fallback(
@@ -165,30 +159,9 @@ async def test_code_getters_environment_priority_and_fallback(
     assert await getter() == [502]
     monkeypatch.delenv(env_var)
     config._config_cache[key] = []
-    assert await getter() == ([400] if key == "request_log_error_codes" else [])
+    assert await getter() == [400]
     config._config_cache[key] = [True]
     assert await getter() == default
-
-
-@pytest.mark.parametrize("status, codes, enabled, banned, expected", [
-    (502, [502], True, False, True),
-    (403, [429], True, True, False),
-    (403, [403], True, False, True),
-    (403, [403], False, True, False),
-    (500, [], True, False, False),
-])
-async def test_retry_and_auto_ban_are_independent(
-    feature_env, monkeypatch, status, codes, enabled, banned, expected
-):
-    config._config_cache.update({
-        "retry_error_codes": codes, "auto_ban_enabled": banned,
-        "auto_ban_error_codes": [status],
-    })
-    disable = AsyncMock()
-    monkeypatch.setattr(api_utils, "set_cred_disabled", disable)
-    assert await api_utils.handle_error_with_retry(status, "owner@example.test", enabled, 0, 2, 0) is expected
-    assert disable.await_count == int(banned)
-    assert await api_utils.handle_error_with_retry(status, "owner@example.test", enabled, 2, 2, 0) is False
 
 
 async def test_deduplication_preview_uses_actual_owner_and_keeps_database_unchanged(feature_env):
@@ -247,7 +220,8 @@ async def test_deduplication_merges_cooldowns_but_preserves_archived_legacy_bans
     assert await feature_env.db.get_disabled_model_ids(owner) == {"model-one"}
     assert await feature_env.db.get_disabled_model_ids(alias) == {"model-two"}
     assert (await feature_env.db.get_credential(owner))["access_token"] == f"verified:refresh:{owner}"
-    assert after["models_checked_at"] is None and after["supported_models"] is None
+    assert after["models_checked_at"] == before["models_checked_at"]
+    assert after["supported_models"] == ["gemini-winner"]
     async with feature_env.db.session() as session:
         raw_models = await session.scalar(storage.select(storage.AntigravityCredential.supported_models).where(
             storage.AntigravityCredential.email == owner,

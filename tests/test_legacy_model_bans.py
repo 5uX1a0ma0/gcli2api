@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event, select
 
 import config
-from src.storage.database import Database, DisabledCredentialModel, MODEL_CAPABILITY_TTL
+from src.storage.database import Database, DisabledCredentialModel
 
 
 API_URL = "https://legacy-model-bans.test"
@@ -94,7 +94,7 @@ async def test_candidate_reads_are_detached_single_selects_with_tristate(databas
     await database.set_model_cooldown(cooling, "claude-other", time.time() + 60)
     await database.update_credential_state(disabled, {"disabled": True})
     await database.update_credential_state(stale, {
-        "models_checked_at": time.time() - MODEL_CAPABILITY_TTL - 1,
+        "models_checked_at": time.time() - 3600,
     })
 
     selects = []
@@ -107,12 +107,12 @@ async def test_candidate_reads_are_detached_single_selects_with_tristate(databas
     event.listen(engine, "before_cursor_execute", capture)
     try:
         matched, unknown = await database.get_model_candidate_snapshot(MODEL, API_URL)
-        assert [email for email, _ in matched] == [known]
-        assert [email for email, _ in unknown] == [unchecked, stale]
+        assert [email for email, _ in matched] == [known, stale]
+        assert [email for email, _ in unknown] == [unchecked]
         assert len(selects) == 1 and "disabled_credential_models" not in selects[0]
 
         matched[0][1]["access_token"] = "local-only"
-        selections = ((known, True), (empty, False), (unchecked, None), (stale, None))
+        selections = ((known, True), (empty, False), (unchecked, None), (stale, True))
         for email, support in selections:
             current = await database.get_model_candidate_by_email(email, MODEL, API_URL)
             assert current[0]["access_token"] == email and current[1] is support

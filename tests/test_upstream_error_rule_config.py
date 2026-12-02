@@ -11,6 +11,7 @@ from fastapi import FastAPI
 import config
 from src.panel import config_routes
 from src.storage.database import Database
+from src.upstream_errors import ErrorAction, ErrorPolicy, parse_upstream_failure
 
 
 @pytest.fixture
@@ -62,7 +63,7 @@ def test_default_preset_exact_matches():
 
 async def test_fresh_get_and_roundtrip_save_do_not_install_implicit_rules(policy_settings):
     assert await config.get_upstream_error_rules() is None
-    assert await config.get_legacy_upstream_error_codes() == (None, None)
+    assert await config.get_upstream_max_retries() == 5
     assert await config.get_auto_ban_enabled() is True
     payload = (await policy_settings.client.get("/config/get")).json()
     assert payload["upstream_error_rule_defaults"] == config.DEFAULT_UPSTREAM_ERROR_RULES
@@ -90,7 +91,6 @@ async def test_explicit_rules_hot_reload_and_restore_without_changing_legacy(pol
     rules[1]["reason"] = "SAMPLE_REASON"
     assert response.json()["saved_config"]["upstream_error_rules"] == rules
     assert await config.get_upstream_error_rules() == rules
-    assert await config.get_legacy_upstream_error_codes() == ({401}, set())
     assert (await policy_settings.client.get("/config/get")).json()["config"]["upstream_error_rules"] == rules
 
     response = await policy_settings.client.post("/config/save", json={"config": {"upstream_error_rules": []}})
@@ -133,19 +133,65 @@ async def test_environment_precedence_and_lock(policy_settings, monkeypatch):
     assert "upstream_error_rules" not in (await policy_settings.client.get("/config/get")).json()["config"]
 
 
-async def test_explicit_legacy_precedence_and_auto_ban_optout(policy_settings, monkeypatch):
-    await policy_settings.seed({"auto_ban_error_codes": [403], "retry_error_codes": [], "auto_ban_enabled": False})
-    assert await config.get_legacy_upstream_error_codes() == ({403}, set())
-    assert await config.get_auto_ban_enabled() is False
+async def test_retired_status_lists_are_inert_even_when_using_defaults(policy_settings, monkeypatch):
+    legacy = {"auto_ban_error_codes": [418], "retry_error_codes": [418]}
+    await policy_settings.seed(legacy)
     monkeypatch.setenv("AUTO_BAN_ERROR_CODES", "[]")
-    monkeypatch.setenv("RETRY_ERROR_CODES", "429, 502")
-    monkeypatch.setenv("AUTO_BAN", "true")
-    assert await config.get_legacy_upstream_error_codes() == (set(), {429, 502})
-    assert await config.get_auto_ban_enabled() is True
-    monkeypatch.setenv("AUTO_BAN_ERROR_CODES", "invalid")
+    monkeypatch.setenv("RETRY_ERROR_CODES", "418")
+
+    def action(policy, status):
+        return policy.action("generation", parse_upstream_failure("generation", status, {}))
+
+    policy = await ErrorPolicy.load()
+    assert action(policy, 418) == ErrorAction()
+    assert action(policy, 403) == ErrorAction(disable=True, retry="switch")
     monkeypatch.setenv("AUTO_BAN", "false")
-    assert await config.get_legacy_upstream_error_codes() == ({403}, {429, 502})
-    assert await config.get_auto_ban_enabled() is False
+    assert action(await ErrorPolicy.load(), 403) == ErrorAction(retry="switch")
+
+    payload = (await policy_settings.client.get("/config/get")).json()
+    assert set(legacy).isdisjoint(payload["config"])
+    assert set(legacy).isdisjoint(payload["env_locked"])
+    response = await policy_settings.client.post("/config/save", json={"config": {
+        "upstream_error_rules": [], "auto_ban_error_codes": "bad", "retry_error_codes": [403],
+    }})
+    assert response.status_code == 200
+    assert set(legacy).isdisjoint(response.json()["saved_config"])
+    assert {key: await policy_settings.db.get_config(key) for key in legacy} == legacy
+    assert action(await ErrorPolicy.load(), 403) == ErrorAction()
+
+
+async def test_max_retries_legacy_fallback_env_lock_and_migration(policy_settings, monkeypatch):
+    await policy_settings.seed({"retry_429_max_retries": 3})
+    payload = (await policy_settings.client.get("/config/get")).json()
+    assert payload["config"]["upstream_max_retries"] == 3
+    assert "retry_429_max_retries" not in payload["config"]
+    monkeypatch.setenv("RETRY_429_MAX_RETRIES", "8")
+    payload = (await policy_settings.client.get("/config/get")).json()
+    assert payload["config"]["upstream_max_retries"] == 8
+    assert "upstream_max_retries" in payload["env_locked"]
+    monkeypatch.setenv("UPSTREAM_MAX_RETRIES", "0")
+    assert await config.get_upstream_max_retries() == 0
+    response = await policy_settings.client.post("/config/save", json={"config": {"upstream_max_retries": 2}})
+    assert response.status_code == 200
+    assert "upstream_max_retries" not in response.json()["saved_config"]
+    assert "upstream_max_retries" not in await policy_settings.db.get_all_config()
+
+    monkeypatch.setenv("UPSTREAM_MAX_RETRIES", "-1")
+    payload = (await policy_settings.client.get("/config/get")).json()
+    assert payload["config"]["upstream_max_retries"] == 3
+    assert "upstream_max_retries" not in payload["env_locked"]
+    response = await policy_settings.client.post("/config/save", json={"config": {"host": "changed"}})
+    assert response.json()["saved_config"]["upstream_max_retries"] == 3
+    response = await policy_settings.client.post("/config/save", json={"config": {"retry_429_max_retries": 2}})
+    assert response.json()["saved_config"]["upstream_max_retries"] == 2
+    assert await config.get_upstream_max_retries() == 2
+
+
+@pytest.mark.parametrize("value", [-1, True, 0.5, "2", None])
+async def test_max_retries_rejects_invalid_values(policy_settings, value):
+    response = await policy_settings.client.post("/config/save", json={"config": {"upstream_max_retries": value}})
+    assert response.status_code == 400
+    assert await policy_settings.db.get_all_config() == {}
 
 
 RULE = {"stage": "generation", "status": 403, "action": "disable"}

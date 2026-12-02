@@ -56,20 +56,53 @@ async def test_failure_backoff_is_shared_by_database_workers(env, monkeypatch):
         await worker.close()
 
 
-@pytest.mark.parametrize("trigger", ["models", "generation"])
-async def test_account_upgrade_is_discovered_on_demand(env, trigger):
+async def test_model_list_and_generation_do_not_recheck_old_capability(env):
     email, data = await env.add("upgrade", [OLD_CLAUDE])
     await manager.get_credential_model_ids(email, data)
     env.upstream.models["upgrade"] = {OLD_CLAUDE: {}, NEW_CLAUDE: {}}
-    assert NEW_CLAUDE not in (await env.db.get_credential_state(email))["supported_models"]
-    await env.db.update_credential_state(email, {"models_checked_at": time.time() - 301})
-    if trigger == "models":
-        assert NEW_CLAUDE in {model["id"] for model in await api.fetch_available_models()}
-    else:
-        assert (await call_api(False)).status_code == 200
+    await env.db.update_credential_state(email, {"models_checked_at": time.time() - 86400})
+    assert NEW_CLAUDE not in {model["id"] for model in await api.fetch_available_models()}
+    assert (await call_api(False)).status_code == 503
+    assert len(env.upstream.probes) == 1
+    assert await api.refresh_credential_models(email) == sorted([OLD_CLAUDE, NEW_CLAUDE])
+    assert (await call_api(False)).status_code == 200
     state = await env.db.get_credential_state(email)
     assert state["supported_models"] == sorted([OLD_CLAUDE, NEW_CLAUDE])
     assert len(env.upstream.probes) == 2
+
+
+@pytest.mark.parametrize("outcome", ["updated", "unavailable", "no_longer_supported"])
+async def test_use_time_token_refresh_discovers_models_and_retains_old_list_on_failure(env, monkeypatch, outcome):
+    email, data = await env.add("old", [NEW_CLAUDE])
+    assert await manager.get_credential_model_ids(email, data) == {NEW_CLAUDE}
+    checked_at = time.time() - 86400
+    api_url = await config.get_antigravity_api_url()
+    await env.db.update_credential_state(email, {
+        "models_checked_at": checked_at,
+        "models_context": storage._legacy_models_context(api_url, data),
+        "models_retry_after": time.time() + 30,
+    })
+    data["expiry"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    await env.db.store_credential(email, data)
+
+    async def refresh(credentials):
+        credentials.access_token = "renewed"
+        credentials.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    monkeypatch.setattr(manager.Credentials, "refresh", refresh)
+    env.upstream.models["renewed"] = {
+        "updated": {NEW_CLAUDE: {}, FLASH: {}}, "unavailable": None,
+        "no_longer_supported": {FLASH: {}},
+    }[outcome]
+    expected_status = 503 if outcome == "no_longer_supported" else 200
+    assert (await call_api(False)).status_code == expected_status
+    assert [probe[1] for probe in env.upstream.probes] == ["old", "renewed"]
+    assert [token for token, _ in env.upstream.generated] == (["renewed"] if expected_status == 200 else [])
+    state = await env.db.get_credential_state(email)
+    assert state["supported_models"] == {
+        "updated": sorted([NEW_CLAUDE, FLASH]), "unavailable": [NEW_CLAUDE], "no_longer_supported": [FLASH],
+    }[outcome]
+    assert (state["models_checked_at"] == checked_at) is (outcome == "unavailable")
 
 
 async def test_complete_union_beyond_twenty_credentials_has_global_probe_limit(env, monkeypatch):
@@ -96,7 +129,7 @@ async def test_complete_union_beyond_twenty_credentials_has_global_probe_limit(e
     assert len(env.upstream.probes) == 27
 
 
-@pytest.mark.parametrize("field", ["access_token", "project_id", "api_url"])
+@pytest.mark.parametrize("field", ["refresh_token", "project_id", "api_url"])
 async def test_failed_new_context_does_not_route_old_capabilities(env, field):
     email, data = await env.add("old", [NEW_CLAUDE])
     await manager.get_credential_model_ids(email, data)
@@ -116,7 +149,7 @@ async def test_failed_new_context_does_not_route_old_capabilities(env, field):
     assert len(env.upstream.probes) == 2
 
 
-@pytest.mark.parametrize("field", ["access_token", "project_id", "api_url"])
+@pytest.mark.parametrize("field", ["refresh_token", "project_id", "api_url"])
 async def test_late_probe_cannot_overwrite_new_context(env, monkeypatch, field):
     email, data = await env.add("old", [OLD_CLAUDE])
     started, release = asyncio.Event(), asyncio.Event()
@@ -288,18 +321,18 @@ async def test_batch_refresh_handles_empty_and_failed_results_independently(env)
     assert (await env.db.get_credential_state(empty))["models_checked_at"] is not None
 
 
-async def test_known_fourth_candidate_precedes_expired_unknowns(env, monkeypatch):
-    for index in range(3):
-        email, data = await env.add(f"expired-{index}", [FLASH])
-        data["expiry"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-        await env.db.store_credential(email, data)
-    fourth, data = await env.add("fourth", [FLASH])
-    assert await manager.get_credential_model_ids(fourth, data) == {FLASH}
-    monkeypatch.setattr(manager, "refresh_token", AsyncMock(return_value=None))
-    monkeypatch.setattr(manager.random, "shuffle", lambda rows: None)
-    assert (await manager.get_valid_credential(FLASH))[0] == fourth
-    manager.refresh_token.assert_not_awaited()
-    assert [probe[1] for probe in env.upstream.probes] == ["fourth"]
+@pytest.mark.parametrize("stream", [False, True])
+async def test_old_verified_third_credential_avoids_false_503(env, stream):
+    await env.add("unknown-first", None)
+    await env.add("unknown-second", None)
+    third, data = await env.add("verified-third", [NEW_CLAUDE])
+    assert await manager.get_credential_model_ids(third, data) == {NEW_CLAUDE}
+    await env.db.update_credential_state(third, {"models_checked_at": time.time() - 86400})
+    env.upstream.probes.clear()
+    result = await call_api(stream)
+    assert isinstance(result, list) if stream else result.status_code == 200
+    assert env.upstream.probes == []
+    assert [token for token, _ in env.upstream.generated] == ["verified-third"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -343,14 +376,18 @@ asyncio.run(main())
     assert len(env.upstream.probes) == 1
 
 
-async def test_imported_models_are_untrusted_until_database_refresh(env):
-    email, data = await env.add("token", [FLASH])
+@pytest.mark.parametrize("available", [False, True])
+async def test_import_probes_and_does_not_trust_models_from_file(env, available):
+    email, data = await env.add("token", [FLASH] if available else None)
+    assert await env.db.delete_credential(email)
     data.update(email=email, supported_models=[NEW_CLAUDE], models_checked_at=time.time() + 3600)
     result = await panel._import_single_credential(data)
     assert result["status"] == "success"
-    assert (await env.db.get_credential_state(email))["models_checked_at"] is None
+    assert result["supported_models"] == ([FLASH] if available else [])
+    assert (result["models_checked_at"] is not None) is available
+    assert [probe[1] for probe in env.upstream.probes] == ["token"]
     assert await manager.get_valid_credential(NEW_CLAUDE) is None
-    assert await manager.get_credential_model_ids(email, data) == {FLASH}
+    assert await manager.get_credential_model_ids(email, data) == ({FLASH} if available else None)
     assert len(env.upstream.probes) == 1
 
 
@@ -427,8 +464,8 @@ async def test_capability_column_migration_preserves_legacy_state(env, monkeypat
         assert (await database.get_next_available_credential(NEW_CLAUDE))[0] == email
         data["access_token"] = "replacement"
         await database.store_credential(email, data)
-        assert (await database.get_credential_state(email))["supported_models"] is None
         assert not await database.save_credential_models(email, snapshot, [NEW_CLAUDE])
+        assert (await database.get_credential_state(email))["supported_models"] == sorted([NEW_CLAUDE, FLASH])
         assert await database.get_disabled_model_ids(email) == {NEW_CLAUDE}
         await database.close()
         await database.initialize()

@@ -27,9 +27,9 @@ _config_initialized = False
 
 # Client Configuration
 
-# 旧读取接口的默认值；新策略不把这些值视为明确配置。
-AUTO_BAN_ERROR_CODES = [403]
-RETRY_ERROR_CODES = [400, 403, 429, 500, 503]
+UPSTREAM_MAX_RETRIES_KEYS = {"upstream_max_retries"}
+LEGACY_UPSTREAM_MAX_RETRIES_KEYS = {"retry_429_max_retries"}
+LEGACY_REMOVED_UPSTREAM_CODE_ENV_VARS = ("AUTO_BAN_ERROR_CODES", "RETRY_ERROR_CODES")
 
 DEFAULT_UPSTREAM_ERROR_RULES = [
     {"stage": "generation", "status": 401, "action": "disable_and_switch"},
@@ -56,9 +56,8 @@ ENV_MAPPINGS = {
     "GOOGLEAPIS_PROXY_URL": "googleapis_proxy_url",
     "ANTIGRAVITY_API_URL": "antigravity_api_url",
     "AUTO_BAN": "auto_ban_enabled",
-    "AUTO_BAN_ERROR_CODES": "auto_ban_error_codes",
-    "RETRY_ERROR_CODES": "retry_error_codes",
     "UPSTREAM_ERROR_RULES": "upstream_error_rules",
+    "UPSTREAM_MAX_RETRIES": "upstream_max_retries",
     "RETRY_429_MAX_RETRIES": "retry_429_max_retries",
     "RETRY_429_ENABLED": "retry_429_enabled",
     "RETRY_429_INTERVAL": "retry_429_interval",
@@ -98,6 +97,11 @@ async def init_config():
         database = await get_database()
         _config_cache = await database.get_all_config()
         _config_initialized = True
+        for env_var in LEGACY_REMOVED_UPSTREAM_CODE_ENV_VARS:
+            if os.getenv(env_var) is not None:
+                log.warning(
+                    f"{env_var} 已下线且不再生效，请改用 UPSTREAM_ERROR_RULES 或面板「上游错误处理」自定义规则"
+                )
     except Exception:
         # 初始化失败时使用空缓存
         _config_cache = {}
@@ -195,23 +199,6 @@ async def _get_error_codes(key: str, env_var: str, default: list[int]) -> list[i
     return list(default) if codes is None else codes
 
 
-async def get_auto_ban_error_codes() -> list[int]:
-    """自动禁用错误码，默认 [403]；空列表表示不按状态码禁用。"""
-    return await _get_error_codes("auto_ban_error_codes", "AUTO_BAN_ERROR_CODES", AUTO_BAN_ERROR_CODES)
-
-
-async def get_retry_error_codes() -> list[int]:
-    """触发自动重试的 HTTP 错误码，与自动禁用设置独立。"""
-    return await _get_error_codes("retry_error_codes", "RETRY_ERROR_CODES", RETRY_ERROR_CODES)
-
-
-async def get_legacy_upstream_error_codes() -> tuple[set[int] | None, set[int] | None]:
-    """Return only configured legacy (auto-ban, retry) lists, not their old defaults."""
-    auto_ban = await _get_explicit_error_codes("auto_ban_error_codes", "AUTO_BAN_ERROR_CODES")
-    retry = await _get_explicit_error_codes("retry_error_codes", "RETRY_ERROR_CODES")
-    return (None if auto_ban is None else set(auto_ban), None if retry is None else set(retry))
-
-
 def validate_upstream_error_rules(value: Any) -> list[dict]:
     """Validate the complete rule array; do not silently drop malformed entries."""
     if not isinstance(value, list):
@@ -256,7 +243,7 @@ def get_upstream_error_rules_env(*, warn: bool = True) -> list[dict] | None:
 
 
 async def get_upstream_error_rules() -> list[dict] | None:
-    """Return the explicit new rule array, or None to use the preset and legacy settings."""
+    """Return the explicit custom rule array, or None to use the built-in preset rules."""
     rules = get_upstream_error_rules_env()
     if rules is not None:
         return rules
@@ -269,16 +256,63 @@ async def get_upstream_error_rules() -> list[dict] | None:
     return None
 
 
-async def get_retry_429_max_retries() -> int:
-    """Get maximum automatic error retries (legacy setting name)."""
-    env_value = os.getenv("RETRY_429_MAX_RETRIES")
-    if env_value:
-        try:
-            return int(env_value)
-        except ValueError:
-            pass
+def _parse_non_negative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("必须是非负整数")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text_val = value.strip()
+        if not text_val:
+            raise ValueError("必须是非负整数")
+        parsed = int(text_val)
+    else:
+        raise ValueError("必须是非负整数")
+    if parsed < 0:
+        raise ValueError("必须大于等于 0")
+    return parsed
 
-    return int(await get_config_value("retry_429_max_retries", 5))
+
+def _upstream_max_retries_env_value(*, warn: bool = True) -> int | None:
+    for env_var in ("UPSTREAM_MAX_RETRIES", "RETRY_429_MAX_RETRIES"):
+        raw = os.getenv(env_var)
+        if raw is None:
+            continue
+        try:
+            return _parse_non_negative_int(raw)
+        except ValueError as exc:
+            if warn:
+                log.warning(f"{env_var} 配置无效，使用数据库配置或默认值: {exc}")
+        return None
+    return None
+
+
+def get_upstream_max_retries_env_locked_keys() -> set[str]:
+    if _upstream_max_retries_env_value(warn=False) is not None:
+        return set(UPSTREAM_MAX_RETRIES_KEYS | LEGACY_UPSTREAM_MAX_RETRIES_KEYS)
+    return set()
+
+
+async def get_upstream_max_retries() -> int:
+    """最大上游错误重试次数：UPSTREAM_MAX_RETRIES → RETRY_429_MAX_RETRIES → 新库键 → 旧库键 → 5。"""
+    if not _config_initialized:
+        await init_config()
+    env_value = _upstream_max_retries_env_value()
+    if env_value is not None:
+        return env_value
+    for key in ("upstream_max_retries", "retry_429_max_retries"):
+        if key not in _config_cache:
+            continue
+        try:
+            return _parse_non_negative_int(_config_cache[key])
+        except ValueError as exc:
+            log.warning(f"{key} 配置无效，使用兼容配置或默认值: {exc}")
+    return 5
+
+
+async def get_retry_429_max_retries() -> int:
+    """兼容旧调用方的别名。"""
+    return await get_upstream_max_retries()
 
 
 async def get_retry_429_enabled() -> bool:

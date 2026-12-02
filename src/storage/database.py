@@ -21,6 +21,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    case,
     delete,
     event,
     func,
@@ -234,16 +235,30 @@ def get_cooldown_group(model_name: str) -> str:
     return model_name
 
 
-MODEL_CAPABILITY_TTL = 300.0
 MODEL_FAILURE_BACKOFF = 30.0
 
 
 def credential_models_context(api_url: str, credential_data: Dict[str, Any]) -> str:
-    """能力仅属于同一 API/project/token 上下文；散列不会包含可读令牌。"""
-    return hashlib.sha256(_dump_json([
-        api_url, credential_data.get("project_id") or "",
-        credential_data.get("access_token") or credential_data.get("token") or "",
-    ]).encode("utf-8")).hexdigest()
+    """能力属于同一端点、项目和授权，不随 access token 的常规刷新失效。"""
+    grant = credential_data.get("refresh_token")
+    if not grant:
+        return _legacy_models_context(api_url, credential_data)
+    return _models_context_hash([api_url, credential_data.get("project_id") or "", "refresh_token", grant])
+
+
+def _models_context_hash(parts: list[str]) -> str:
+    return hashlib.sha256(_dump_json(parts).encode("utf-8")).hexdigest()
+
+
+def _legacy_models_context(api_url: str, data: Dict[str, Any]) -> str:
+    return _models_context_hash([api_url, data.get("project_id") or "",
+                                 data.get("access_token") or data.get("token") or ""])
+
+
+def _models_context_changed(previous: Dict[str, Any], current: Dict[str, Any]) -> bool:
+    return (previous["project_id"] != current["project_id"]
+            or previous["refresh_token"] != current["refresh_token"]
+            or (not current["refresh_token"] and previous["access_token"] != current["access_token"]))
 
 
 async def _models_api_url(api_url: Optional[str] = None) -> str:
@@ -255,20 +270,20 @@ async def _models_api_url(api_url: Optional[str] = None) -> str:
 
 
 def _models_info(row, api_url: str, *, now: Optional[float] = None) -> Dict[str, Any]:
-    context = credential_models_context(api_url, {"access_token": row.access_token, "project_id": row.project_id})
-    same_context = row.models_context == context
-    models = _load_json(row.supported_models, [])
+    data = {"access_token": row.access_token, "refresh_token": row.refresh_token, "project_id": row.project_id}
+    context = credential_models_context(api_url, data)
+    same_context = row.models_context in (context, _legacy_models_context(api_url, data))
+    models = _load_json(row.supported_models, None)
     known = same_context and row.models_checked_at is not None and isinstance(models, list)
     effective = sorted({m for m in models if isinstance(m, str) and m}) if known else None
     now = time.time() if now is None else now
-    fresh = known and now < row.models_checked_at + MODEL_CAPABILITY_TTL
     backoff = same_context and row.models_retry_after is not None and now < row.models_retry_after
     return {
         "supported_models": effective,
         "models_checked_at": row.models_checked_at if known else None,
         "models_context": context,
         "models_retry_after": row.models_retry_after if same_context else None,
-        "needs_refresh": not fresh and not backoff,
+        "needs_refresh": not known and not backoff,
     }
 
 
@@ -446,6 +461,7 @@ class Database:
         self, email: str, credential_data: Dict[str, Any]
     ) -> bool:
         """存储或更新凭证（以 email 为唯一键，保留状态字段）"""
+        api_url = await _models_api_url()
         async with self.session() as s:
             row = await s.scalar(
                 select(AntigravityCredential).where(AntigravityCredential.email == email)
@@ -461,11 +477,15 @@ class Database:
             supported_models = credential_data.get("supported_models")
 
             if row:
-                context_changed = row.access_token != access_token or row.project_id != project_id
+                previous = _row_to_credential_dict(row)
+                current = {"access_token": access_token, "refresh_token": refresh_token, "project_id": project_id}
+                context_changed = _models_context_changed(previous, current)
                 if context_changed:
                     row.models_context = None
                     row.models_checked_at = None
                     row.models_retry_after = None
+                elif row.models_context == _legacy_models_context(api_url, previous):
+                    row.models_context = credential_models_context(api_url, current)
                 row.access_token = access_token
                 row.refresh_token = refresh_token
                 row.client_id = client_id
@@ -476,7 +496,7 @@ class Database:
                 if tier:
                     row.tier = tier
                 if isinstance(supported_models, list):
-                    # 导入能力只能作为过期缓存，不能覆盖已验证的同上下文结果。
+                    # 未经探测的导入列表不能覆盖已验证结果。
                     if context_changed or row.models_checked_at is None:
                         row.supported_models = _dump_json(supported_models)
                 row.updated_at = time.time()
@@ -505,8 +525,17 @@ class Database:
         values = {"access_token": refreshed["access_token"], "expiry": refreshed["expiry"],
                   "refresh_token": refreshed["refresh_token"], "credential_revision": uuid4().hex,
                   "updated_at": time.time()}
-        if previous["access_token"] != refreshed["access_token"]:
+        current = {**previous, **refreshed}
+        if _models_context_changed(previous, current):
             values.update(models_context=None, models_checked_at=None, models_retry_after=None)
+        elif previous["access_token"] != current["access_token"]:
+            api_url = await _models_api_url()
+            # 在替换 access token 的同一条 UPDATE 中兼容旧指纹。
+            values["models_context"] = case(
+                (AntigravityCredential.models_context == _legacy_models_context(api_url, previous),
+                 credential_models_context(api_url, current)),
+                else_=AntigravityCredential.models_context,
+            )
         async with self.session() as s:
             result = await s.execute(AntigravityCredential.__table__.update().where(
                 AntigravityCredential.email == email,
@@ -590,6 +619,7 @@ class Database:
         }
         if not affected:
             return []
+        api_url = await _models_api_url()
         removed = []
         async with self.session() as s:
             rows = (await s.scalars(
@@ -624,11 +654,13 @@ class Database:
                 ]
                 capability_updates = {}
                 verified_data = verified[keep_email]["credential_data"]
-                if any(verified_data[key] != keep_snapshot["credential_data"][key]
-                       for key in ("access_token", "project_id")):
+                previous = keep_snapshot["credential_data"]
+                if _models_context_changed(previous, verified_data):
                     capability_updates = {
                         "models_context": None, "models_checked_at": None, "models_retry_after": None,
                     }
+                elif by_email[keep_email].models_context == _legacy_models_context(api_url, previous):
+                    capability_updates["models_context"] = credential_models_context(api_url, verified_data)
                 # 条件更新也为 SQLite 获取写锁，防止核对之后保留项被并发删除/覆盖。
                 result = await s.execute(
                     AntigravityCredential.__table__.update().where(*conditions).values(
@@ -766,6 +798,7 @@ class Database:
             conditions = [
                 AntigravityCredential.email == email, *_credential_identity_conditions(data),
                 AntigravityCredential.access_token == data["access_token"],
+                AntigravityCredential.refresh_token == data["refresh_token"],
                 AntigravityCredential.project_id == data["project_id"],
             ]
             if models is None:

@@ -111,8 +111,8 @@ async def request_env(monkeypatch):
     monkeypatch.setattr(config, "_config_cache", {
         "prompt_rewrite_enabled": True, "prompt_rewrite_use_default_keywords": True,
         "prompt_rewrite_rules": [], "return_thoughts_to_frontend": False,
-        "retry_429_enabled": True, "retry_429_max_retries": 1, "retry_429_interval": 0,
-        "retry_error_codes": [503], "auto_ban_enabled": False, "auto_ban_error_codes": [],
+        "retry_429_enabled": True, "upstream_max_retries": 1, "retry_429_interval": 0,
+        "auto_ban_enabled": False,
         "usage_log_enabled": False, "antigravity_api_url": "https://upstream.test",
         "anti_truncation_max_attempts": 2,
     })
