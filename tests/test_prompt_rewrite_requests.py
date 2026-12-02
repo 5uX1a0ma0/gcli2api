@@ -14,6 +14,7 @@ from src.converter.antigravity_fix import normalize_antigravity_request
 from src.converter.prompt_identity import OFFICIAL_ANTIGRAVITY_IDENTITY
 from src.converter.prompt_rewrite import cloak_text, rewrite_request
 from src.router.antigravity import anthropic, gemini, openai
+from src.router.stream_passthrough import build_streaming_response_or_error
 
 
 MODEL = "gemini-2.5-flash"
@@ -157,7 +158,6 @@ async def request_env(monkeypatch):
     monkeypatch.setattr(api, "_record_request_body_detail", detail)
     for name in ("record_usage_log", "record_api_call_success", "record_api_call_error"):
         monkeypatch.setattr(api, name, AsyncMock())
-    monkeypatch.setattr(api, "parse_and_log_cooldown", AsyncMock(return_value=None))
     state.rewrite = Mock(wraps=rewrite_request)
     state.getters = {}
     state.info = Mock()
@@ -258,6 +258,70 @@ async def test_anti_truncation_and_error_retry_keep_rewritten_instructions_and_h
 
 
 @pytest.mark.parametrize("api_format", ROUTERS)
+async def test_continuation_cannot_reset_the_retry_budget(request_env, api_format):
+    request_env.outcomes = [(503, None), (200, "MAX_TOKENS"), (503, None), (200, "STOP")]
+    path, body = client_request(api_format, stream=True, anti_truncation=True)
+    response = await request_env.client.post(path, json=body)
+    assert response.status_code == 200
+    assert len(request_env.sent) == 3
+    assert "Codex upstream output" in response.text
+    assert "try again" in response.text
+    if api_format == "anthropic":
+        assert "event: error" in response.text and "message_stop" not in response.text
+
+
+@pytest.mark.parametrize("api_format", ROUTERS)
+@pytest.mark.parametrize("anti_truncation", [False, True])
+async def test_interrupted_stream_reports_error_without_replay(request_env, api_format, anti_truncation, monkeypatch):
+    calls = 0
+    closed = False
+
+    async def interrupted(**kwargs):
+        nonlocal calls, closed
+        calls += 1
+        try:
+            yield 'data: {"candidates":[{"content":{"parts":[{"text":"partial text"}]}}]}\n\n'
+            raise httpx.ReadError("stream interrupted")
+        finally:
+            closed = True
+
+    monkeypatch.setattr(api, "stream_post_async", interrupted)
+    path, body = client_request(api_format, stream=True, anti_truncation=anti_truncation)
+    response = await request_env.client.post(path, json=body)
+    assert response.status_code == 200
+    assert response.text.count("partial text") == 1
+    assert "Upstream stream interrupted" in response.text
+    assert calls == 1 and closed
+    if api_format == "anthropic":
+        assert "event: error" in response.text and "message_stop" not in response.text
+
+
+@pytest.mark.parametrize("fail_message", ["http.response.start", "http.response.body"])
+async def test_prefetched_stream_closes_when_client_disconnects(fail_message):
+    closed = False
+
+    async def source():
+        nonlocal closed
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed = True
+
+    async def send(message):
+        if message["type"] == fail_message:
+            raise OSError("peer disconnected")
+
+    async def receive():
+        raise AssertionError("ASGI 2.4 does not need a disconnect listener")
+
+    response = await build_streaming_response_or_error(source())
+    with pytest.raises(Exception, match="[Dd]isconnect|^$"):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert closed
+
+
+@pytest.mark.parametrize("api_format", ROUTERS)
 @pytest.mark.parametrize("stream", [False, True])
 async def test_health_checks_finish_before_config_lookup_or_rewrite(request_env, api_format, stream):
     if api_format == "gemini":
@@ -288,7 +352,8 @@ async def test_normalization_no_longer_deletes_any_instruction_or_conversation_t
     }
     before = copy.deepcopy(original)
     normalized = await normalize_antigravity_request(original)
-    assert normalized["systemInstruction"] == original["systemInstruction"]
+    assert normalized["systemInstruction"]["role"] == "user"
+    assert normalized["systemInstruction"]["parts"] == original["systemInstruction"]["parts"]
     assert normalized["contents"] == original["contents"]
     assert original == before
 

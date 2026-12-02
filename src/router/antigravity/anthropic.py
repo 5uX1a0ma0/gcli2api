@@ -6,6 +6,7 @@ Anthropic Router - Handles Anthropic/Claude format API requests via Antigravity
 # 标准库
 import json
 import sys
+from contextlib import aclosing
 from pathlib import Path
 
 # 添加项目根目录到Python路径
@@ -43,7 +44,7 @@ from src.models import ClaudeRequest, model_to_dict
 from src.token_estimator import estimate_input_tokens
 
 # 本地模块 - API 层
-from src.api.antigravity import non_stream_request, stream_request
+from src.api.antigravity import GenerationContext, non_stream_request, stream_request
 
 # 本地模块 - 转换器
 from src.converter.anthropic2gemini import (
@@ -164,106 +165,46 @@ async def messages(
 
     # ========== 流式请求 ==========
 
-    # ========== 流式抗截断生成器 ==========
+    async def convert_stream(source):
+        async with aclosing(source):
+            try:
+                first = await read_first_async_item(source)
+            except StopAsyncIteration:
+                return
+            if isinstance(first, Response):
+                yield first
+                return
+
+            async def as_bytes():
+                yield first.encode("utf-8") if isinstance(first, str) else first
+                async for chunk in source:
+                    yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+
+            async with aclosing(as_bytes()) as chunks:
+                async with aclosing(gemini_stream_to_anthropic_stream(chunks, real_model, 200)) as converted:
+                    async for chunk in converted:
+                        if chunk:
+                            yield chunk
+
     async def anti_truncation_generator():
         max_attempts = await get_anti_truncation_max_attempts()
-
-        # 首先对payload应用反截断指令
-        anti_truncation_payload = apply_anti_truncation(api_request)
-
-        first_attempt_stream = stream_request(body=anti_truncation_payload, native=False, log_ctx=log_ctx)
-        try:
-            first_chunk = await read_first_async_item(first_attempt_stream)
-        except StopAsyncIteration:
-            return
-
-        if isinstance(first_chunk, Response):
-            yield first_chunk
-            return
-
-        first_attempt_pending = True
+        context = GenerationContext()
 
         async def stream_request_wrapper(payload):
-            nonlocal first_attempt_pending
+            return StreamingResponse(
+                stream_request(body=payload, native=False, log_ctx=log_ctx, context=context),
+                media_type="text/event-stream",
+            )
 
-            if first_attempt_pending:
-                first_attempt_pending = False
-                stream_gen = prepend_async_item(first_chunk, first_attempt_stream)
-            else:
-                stream_gen = stream_request(body=payload, native=False, log_ctx=log_ctx)
-            return StreamingResponse(stream_gen, media_type="text/event-stream")
-
-        # 创建反截断处理器
         processor = AntiTruncationStreamProcessor(
-            stream_request_wrapper,
-            anti_truncation_payload,
-            max_attempts,
+            stream_request_wrapper, apply_anti_truncation(api_request), max_attempts, strict=True,
         )
+        async with aclosing(convert_stream(processor.process_stream())) as converted:
+            async for chunk in converted:
+                yield chunk
 
-        # 包装以确保是bytes流
-        async def bytes_wrapper():
-            async for chunk in processor.process_stream():
-                if isinstance(chunk, str):
-                    yield chunk.encode('utf-8')
-                else:
-                    yield chunk
-
-        # 直接将整个流传递给转换器
-        async for anthropic_chunk in gemini_stream_to_anthropic_stream(
-            bytes_wrapper(),
-            real_model,
-            200
-        ):
-            if anthropic_chunk:
-                yield anthropic_chunk
-
-    # ========== 普通流式生成器 ==========
-    async def normal_stream_generator():
-        # 调用 API 层的流式请求（不使用 native 模式）
-        stream_gen = stream_request(body=api_request, native=False, log_ctx=log_ctx)
-        try:
-            first_chunk = await read_first_async_item(stream_gen)
-        except StopAsyncIteration:
-            return
-
-        if isinstance(first_chunk, Response):
-            yield first_chunk
-            return
-
-        # 包装流式生成器以处理错误响应
-        async def gemini_chunk_wrapper():
-            async for chunk in prepend_async_item(first_chunk, stream_gen):
-                # 检查是否是Response对象（错误情况）
-                if isinstance(chunk, Response):
-                    # 错误响应，不进行转换，直接传递
-                    try:
-                        error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
-                        gemini_error = json.loads(error_content.decode('utf-8'))
-                        anthropic_error = gemini_to_anthropic_response(
-                            gemini_error,
-                            real_model,
-                            chunk.status_code
-                        )
-                        yield f"data: {json.dumps(anthropic_error)}\n\n".encode('utf-8')
-                    except Exception:
-                        yield f"data: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': 'Stream error'}})}\n\n".encode('utf-8')
-                    yield b"data: [DONE]\n\n"
-                    return
-                else:
-                    # 确保是bytes类型
-                    if isinstance(chunk, str):
-                        yield chunk.encode('utf-8')
-                    else:
-                        yield chunk
-
-        # 使用转换器处理整个流
-        async for anthropic_chunk in gemini_stream_to_anthropic_stream(
-            gemini_chunk_wrapper(),
-            real_model,
-            200
-        ):
-            if anthropic_chunk:
-                yield anthropic_chunk
+    def normal_stream_generator():
+        return convert_stream(stream_request(body=api_request, native=False, log_ctx=log_ctx))
 
     # ========== 根据模式选择生成器 ==========
     if use_anti_truncation:

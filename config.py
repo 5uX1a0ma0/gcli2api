@@ -27,9 +27,24 @@ _config_initialized = False
 
 # Client Configuration
 
-# 需要自动封禁的错误码 (默认值，可通过环境变量或配置覆盖)
+# 旧读取接口的默认值；新策略不把这些值视为明确配置。
 AUTO_BAN_ERROR_CODES = [403]
 RETRY_ERROR_CODES = [400, 403, 429, 500, 503]
+
+DEFAULT_UPSTREAM_ERROR_RULES = [
+    {"stage": "generation", "status": 401, "action": "disable_and_switch"},
+    {"stage": "generation", "status": 403, "action": "disable_and_switch"},
+    {"stage": "generation", "status": 429, "reason": "QUOTA_EXHAUSTED", "action": "switch"},
+    {"stage": "generation", "status": 429, "reason": "RATE_LIMIT_EXCEEDED", "action": "retry"},
+    {"stage": "generation", "status": 500, "action": "retry"},
+    {"stage": "generation", "status": 502, "action": "retry"},
+    {"stage": "generation", "status": 503, "action": "retry"},
+    {"stage": "discovery", "status": 401, "action": "disable_and_switch"},
+    {"stage": "discovery", "status": 403, "action": "disable_and_switch"},
+    {"stage": "oauth", "status": 400, "reason": "invalid_grant", "action": "disable_and_switch"},
+]
+_UPSTREAM_ERROR_STAGES = ("generation", "discovery", "oauth")
+_UPSTREAM_ERROR_ACTIONS = ("return", "retry", "switch", "disable", "disable_and_switch")
 
 # ====================== 环境变量映射表 ======================
 # 统一维护环境变量名和配置键名的映射关系
@@ -43,6 +58,7 @@ ENV_MAPPINGS = {
     "AUTO_BAN": "auto_ban_enabled",
     "AUTO_BAN_ERROR_CODES": "auto_ban_error_codes",
     "RETRY_ERROR_CODES": "retry_error_codes",
+    "UPSTREAM_ERROR_RULES": "upstream_error_rules",
     "RETRY_429_MAX_RETRIES": "retry_429_max_retries",
     "RETRY_429_ENABLED": "retry_429_enabled",
     "RETRY_429_INTERVAL": "retry_429_interval",
@@ -62,7 +78,6 @@ ENV_MAPPINGS = {
     "REQUEST_LOG_ENABLED": "request_log_enabled",
     "REQUEST_LOG_ERROR_CODES": "request_log_error_codes",
     "CREDENTIAL_SELECT_MODE": "credential_select_mode",
-    "FREE_ACCOUNT_PRIORITY_ENABLED": "free_account_priority_enabled",
     "HOST": "host",
     "PORT": "port",
     "API_PASSWORD": "api_password",
@@ -152,15 +167,14 @@ async def get_proxy_config():
 
 async def get_auto_ban_enabled() -> bool:
     """Get auto ban enabled setting."""
-    env_value = os.getenv("AUTO_BAN")
-    if env_value:
-        return env_value.lower() in ("true", "1", "yes", "on")
+    value = await get_config_value("auto_ban_enabled", True, "AUTO_BAN")
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
 
-    return bool(await get_config_value("auto_ban_enabled", False))
 
-
-async def _get_error_codes(key: str, env_var: str, default: list[int]) -> list[int]:
-    """环境变量与数据库使用相同格式；无效值回退并记录原因。"""
+async def _get_explicit_error_codes(key: str, env_var: str) -> list[int] | None:
+    """Resolve a valid explicit code list, preserving an explicitly empty list."""
     env_value = os.getenv(env_var)
     if env_value:
         try:
@@ -173,7 +187,12 @@ async def _get_error_codes(key: str, env_var: str, default: list[int]) -> list[i
             return parse_error_codes(value)
         except ValueError as exc:
             log.warning(f"{key} 配置无效，使用默认值: {exc}")
-    return list(default)
+    return None
+
+
+async def _get_error_codes(key: str, env_var: str, default: list[int]) -> list[int]:
+    codes = await _get_explicit_error_codes(key, env_var)
+    return list(default) if codes is None else codes
 
 
 async def get_auto_ban_error_codes() -> list[int]:
@@ -184,6 +203,70 @@ async def get_auto_ban_error_codes() -> list[int]:
 async def get_retry_error_codes() -> list[int]:
     """触发自动重试的 HTTP 错误码，与自动禁用设置独立。"""
     return await _get_error_codes("retry_error_codes", "RETRY_ERROR_CODES", RETRY_ERROR_CODES)
+
+
+async def get_legacy_upstream_error_codes() -> tuple[set[int] | None, set[int] | None]:
+    """Return only configured legacy (auto-ban, retry) lists, not their old defaults."""
+    auto_ban = await _get_explicit_error_codes("auto_ban_error_codes", "AUTO_BAN_ERROR_CODES")
+    retry = await _get_explicit_error_codes("retry_error_codes", "RETRY_ERROR_CODES")
+    return (None if auto_ban is None else set(auto_ban), None if retry is None else set(retry))
+
+
+def validate_upstream_error_rules(value: Any) -> list[dict]:
+    """Validate the complete rule array; do not silently drop malformed entries."""
+    if not isinstance(value, list):
+        raise ValueError("上游错误规则必须是数组")
+    rules = []
+    seen = set()
+    for index, rule in enumerate(value, start=1):
+        label = f"上游错误规则第 {index} 条"
+        if not isinstance(rule, dict) or rule.keys() - {"stage", "status", "reason", "action"}:
+            raise ValueError(f"{label}必须是仅含 stage、status、可选 reason 和 action 的对象")
+        stage, status, action = rule.get("stage"), rule.get("status"), rule.get("action")
+        if stage not in _UPSTREAM_ERROR_STAGES:
+            raise ValueError(f"{label}的 stage 必须是 generation、discovery 或 oauth")
+        if type(status) is not int or not 400 <= status <= 599:
+            raise ValueError(f"{label}的 status 必须是 400–599 的整数")
+        if action not in _UPSTREAM_ERROR_ACTIONS:
+            raise ValueError(f"{label}的 action 必须是 return、retry、switch、disable 或 disable_and_switch")
+        normalized = {"stage": stage, "status": status, "action": action}
+        reason = ""
+        if "reason" in rule:
+            if not isinstance(rule["reason"], str) or not (reason := rule["reason"].strip()):
+                raise ValueError(f"{label}的 reason 必须是非空字符串；匹配任意原因时请省略它")
+            normalized["reason"] = reason
+        selector = (stage, status, reason.casefold())
+        if selector in seen:
+            raise ValueError(f"{label}与已有规则的阶段、状态码及原因重复")
+        seen.add(selector)
+        rules.append(normalized)
+    return rules
+
+
+def get_upstream_error_rules_env(*, warn: bool = True) -> list[dict] | None:
+    raw = os.getenv("UPSTREAM_ERROR_RULES")
+    if raw is None:
+        return None
+    try:
+        return validate_upstream_error_rules(json.loads(raw))
+    except ValueError as exc:
+        if warn:
+            log.warning(f"UPSTREAM_ERROR_RULES 配置无效，使用数据库配置或默认规则: {exc}")
+        return None
+
+
+async def get_upstream_error_rules() -> list[dict] | None:
+    """Return the explicit new rule array, or None to use the preset and legacy settings."""
+    rules = get_upstream_error_rules_env()
+    if rules is not None:
+        return rules
+    value = await get_config_value("upstream_error_rules")
+    if value is not None:
+        try:
+            return validate_upstream_error_rules(value)
+        except ValueError as exc:
+            log.warning(f"upstream_error_rules 配置无效，使用默认规则: {exc}")
+    return None
 
 
 async def get_retry_429_max_retries() -> int:
@@ -801,16 +884,6 @@ async def get_credential_select_mode() -> str:
         log.warning(f"无效的凭证选择模式: {value}，回落为 cache")
         return "cache"
     return value
-
-
-async def get_free_account_priority_enabled() -> bool:
-    """默认优先使用支持目标模型的 Non-paid 凭证，可通过面板或环境变量关闭。"""
-    value = await get_config_value(
-        "free_account_priority_enabled", True, "FREE_ACCOUNT_PRIORITY_ENABLED"
-    )
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes", "on")
-    return bool(value)
 
 
 async def get_oauth_proxy_url() -> str:

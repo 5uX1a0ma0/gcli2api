@@ -17,12 +17,17 @@ from config import (
 from log import log
 
 from src.httpx_client import get_async, post_async
+from src.upstream_errors import UpstreamFailure, parse_upstream_failure
 
 
 class TokenError(Exception):
     """Token相关错误"""
 
-    pass
+    def __init__(self, message: str, failure: UpstreamFailure | None = None):
+        super().__init__(message)
+        self.failure = failure
+        self.status_code = failure.status if failure else None
+        self.reason = failure.reason if failure else None
 
 
 class Credentials:
@@ -88,39 +93,37 @@ class Credentials:
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
-            response.raise_for_status()
+            if not 200 <= response.status_code < 300:
+                failure = parse_upstream_failure("oauth", response.status_code, response.content, response.headers)
+                raise TokenError(f"Token刷新失败 (HTTP {failure.status})", failure)
 
             token_data = response.json()
-            self.access_token = token_data["access_token"]
+            access_token = token_data["access_token"]
+            if not isinstance(access_token, str) or not access_token:
+                raise ValueError("Missing access_token")
 
+            expires_at = self.expires_at
             if "expires_in" in token_data:
                 expires_in = int(token_data["expires_in"])
                 current_utc = datetime.now(timezone.utc)
-                self.expires_at = current_utc + timedelta(seconds=expires_in)
+                expires_at = current_utc + timedelta(seconds=expires_in)
                 log.debug(
                     f"Token刷新: 当前UTC时间={current_utc.isoformat()}, "
                     f"有效期={expires_in}秒, "
-                    f"过期时间={self.expires_at.isoformat()}"
+                    f"过期时间={expires_at.isoformat()}"
                 )
 
-            if "refresh_token" in token_data:
-                self.refresh_token = token_data["refresh_token"]
+            self.access_token, self.expires_at = access_token, expires_at
+            replacement = token_data.get("refresh_token")
+            if isinstance(replacement, str) and replacement:
+                self.refresh_token = replacement
 
             log.debug(f"Token刷新成功，过期时间: {self.expires_at}")
 
+        except TokenError:
+            raise
         except Exception as e:
-            error_msg = str(e)
-            status_code = None
-            if hasattr(e, 'response') and hasattr(e.response, 'status_code'):
-                status_code = e.response.status_code
-                error_msg = f"Token刷新失败 (HTTP {status_code}): {error_msg}"
-            else:
-                error_msg = f"Token刷新失败: {error_msg}"
-
-            log.error(error_msg)
-            token_error = TokenError(error_msg)
-            token_error.status_code = status_code
-            raise token_error
+            raise TokenError(f"Token刷新失败 ({type(e).__name__})") from e
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Credentials":

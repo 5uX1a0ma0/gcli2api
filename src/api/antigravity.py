@@ -9,13 +9,13 @@ import json
 import time
 import traceback
 import uuid
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Callable, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Response
 from config import (
     get_antigravity_api_url,
-    get_auto_ban_error_codes,
     get_request_log_enabled,
     get_request_log_error_codes,
     get_usage_log_enabled,
@@ -23,11 +23,11 @@ from config import (
 from log import log
 
 from src.credential_manager import (
+    CredentialSelection,
+    oauth_refresh_policy,
     add_credential,
     get_available_model_ids,
     get_valid_credential,
-    mark_credential_model_unavailable,
-    get_model_paid_status,
     refresh_token,
     should_refresh_token,
 )
@@ -43,14 +43,13 @@ from src.usage_log import (
     record_usage_log,
 )
 from src.request_body_log import record_request_body
+from src.upstream_errors import ErrorPolicy, parse_upstream_failure
 
 # 导入共同的基础功能
 from src.api.utils import (
-    handle_error_with_retry,
     get_retry_config,
     record_api_call_success,
     record_api_call_error,
-    parse_and_log_cooldown,
 )
 
 # ==================== 全局凭证管理器 ====================
@@ -313,62 +312,6 @@ def build_antigravity_headers(
     return headers
 
 
-def _is_retryable_status(
-    status_code: int, retry_error_codes: List[int], disable_error_codes: List[int]
-) -> bool:
-    """配置的重试码或禁用码均需进入错误处理，由各自的开关决定操作。"""
-    return status_code in retry_error_codes or status_code in disable_error_codes
-
-
-def _is_model_not_found_error(status_code: int) -> bool:
-    """实际模型生成请求返回 HTTP 404 时，禁用该凭证下对应的模型。"""
-    return status_code == 404
-
-
-async def _switch_credential_for_retry(
-    *,
-    next_cred_task: Optional[asyncio.Task],
-    retry_interval: float,
-    refresh_credential_fast: Callable[[], Any],
-    apply_cred_result: Callable[[Tuple[str, Dict[str, Any]]], bool],
-    log_prefix: str,
-) -> Tuple[bool, Optional[asyncio.Task]]:
-    """优先使用预热凭证，失败后退回同步刷新。"""
-    if next_cred_task is not None:
-        try:
-            cred_result = await next_cred_task
-            next_cred_task = None
-            if cred_result and apply_cred_result(cred_result):
-                await asyncio.sleep(retry_interval)
-                return True, next_cred_task
-        except Exception as e:
-            log.warning(f"{log_prefix} 预热凭证任务失败: {e}")
-            next_cred_task = None
-
-    await asyncio.sleep(retry_interval)
-    if await refresh_credential_fast():
-        return True, next_cred_task
-
-    return False, next_cred_task
-
-
-async def _select_retry_credential(
-    model_name: str, session_key: Optional[str], excluded_emails: set[str],
-    failed_email: Optional[str] = None,
-) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """错误后优先换凭证，无替代时有限重试当前凭证；永久禁用由选取层过滤。"""
-    if failed_email:
-        replacement = await get_valid_credential(
-            model_name=model_name, session_key=session_key,
-            excluded_emails=excluded_emails | {failed_email},
-        )
-        if replacement:
-            return replacement
-    return await get_valid_credential(
-        model_name=model_name, session_key=session_key, excluded_emails=excluded_emails
-    )
-
-
 # ==================== 新的流式和非流式请求函数 ====================
 
 def _derive_session_key(model_name: str, body: Dict[str, Any]) -> Optional[str]:
@@ -444,689 +387,247 @@ async def _record_request_body_detail(
         return ""
 
 
-async def stream_request(
-    body: Dict[str, Any],
-    native: bool = False,
-    headers: Optional[Dict[str, str]] = None,
-    log_ctx: Optional[Dict[str, Any]] = None,
-):
-    """
-    流式请求函数
+GENERATION_TIMEOUT = 900.0
 
-    Args:
-        body: 请求体
-        native: 是否返回原生bytes流，False则返回str流
-        headers: 额外的请求头
 
-    Yields:
-        Response对象（错误时）或 bytes流/str流（成功时）
-    """
-    model_name = resolve_profile(body.get("model", "")).upstream
+class GenerationDeadlineExceeded(Exception):
+    pass
 
-    # 请求日志：开始时间与基础条目（成功/失败均会记录一次）
-    log_entry = _base_log_entry(model_name, "", True, log_ctx)
-    log_start_time = time.time()
 
-    # 凭证亲和: 从请求内容派生会话 key
-    session_key = _derive_session_key(model_name, body)
-    excluded_emails: set[str] = set()
+class GenerationContext:
+    """One request's upstream deadline, policy and candidate selection."""
 
-    # 1. 获取有效凭证
-    cred_result = await get_valid_credential(
-        model_name=model_name, session_key=session_key, excluded_emails=excluded_emails
-    )
+    def __init__(self):
+        self.deadline = asyncio.get_running_loop().time() + GENERATION_TIMEOUT
+        self.policy = None
+        self.api_url = ""
+        self.remaining_retries = 0
+        self.retry_interval = 0.0
+        self.selection = None
+        self.excluded: set[str] = set()
+        self.last_email = None
 
-    if not cred_result:
-        # 如果返回值是None，直接返回错误500
-        log.error("[ANTIGRAVITY STREAM] 当前无可用凭证")
-        log_entry.update({
-            "status_code": 500, "success": False,
-            "error_message": "当前无可用凭证", "use_time": time.time() - log_start_time,
-        })
-        await record_usage_log(log_entry)
-        yield Response(
-            content=json.dumps({"error": "当前无可用凭证"}),
-            status_code=500,
-            media_type="application/json"
-        )
-        return
-
-    current_file, credential_data = cred_result
-    log_entry["credential_email"] = current_file
-    access_token = credential_data.get("access_token") or credential_data.get("token")
-    project_id = credential_data.get("project_id", "")
-
-    if not access_token:
-        log.error(f"[ANTIGRAVITY STREAM] No access token in credential: {current_file}")
-        # 记录失败日志（含涉及的凭证）
-        log_entry.update({
-            "status_code": 500, "success": False,
-            "error_message": "凭证中没有访问令牌", "use_time": time.time() - log_start_time,
-        })
-        await record_usage_log(log_entry)
-        yield Response(
-            content=json.dumps({"error": "凭证中没有访问令牌"}),
-            status_code=500,
-            media_type="application/json"
-        )
-        return
-
-    # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
-    target_url = f"{await get_antigravity_api_url()}/v1internal:streamGenerateContent?alt=sse"
-
-    auth_headers = build_antigravity_headers(access_token, headers, model_name)
-
-    # 构建 CLI 格式请求体
-    inner_request = body.get("request", body)
-    final_payload, _ = await wrap_cli_request(inner_request, model_name, project_id)
-
-    # 3. 调用stream_post_async进行请求
-    retry_config = await get_retry_config()
-    max_retries = retry_config["max_retries"]
-    retry_interval = retry_config["retry_interval"]
-    RETRY_ERROR_CODES = retry_config["retry_error_codes"]
-
-    DISABLE_ERROR_CODES = await get_auto_ban_error_codes()  # 禁用凭证的错误码
-    last_error_response = None  # 记录最后一次的错误响应
-    last_error_body = ""  # 详细日志：最后一次的错误响应体
-    next_cred_task = None  # 预热的下一个凭证任务
-    retry_failed_email: Optional[str] = None
-
-    # 内部函数：快速更新凭证(只更新token和project_id,避免重建整个请求)
-    async def refresh_credential_fast():
-        nonlocal current_file, access_token, auth_headers, project_id, final_payload
-        cred_result = await _select_retry_credential(
-            model_name, session_key, excluded_emails, retry_failed_email
-        )
-        if not cred_result:
-            return None
-        current_file, credential_data = cred_result
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token:
-            return None
-        # 只更新token和project_id,不重建整个headers和payload
-        auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
-        return True
-
-    def apply_cred_result(cred_result: Tuple[str, Dict[str, Any]]) -> bool:
-        nonlocal current_file, access_token, project_id, auth_headers, final_payload
-        if cred_result[0] in excluded_emails:
-            return False
-        current_file, credential_data = cred_result
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token or not project_id:
-            return False
-        auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
-        return True
-
-    attempt = 0
-    while attempt <= max_retries:
-        retry_failed_email = None
-        success_recorded = False  # 标记是否已记录成功
-        need_retry = False  # 标记是否需要重试
-        model_not_found = False
-        usage_tokens: Dict[str, int] = {}  # 从流中提取的 token 用量
-        attempt_start_time = time.time()  # 本次上游调用开始时间
-
-        async def _log_stream_result(status_code: int, success: bool, error_message: str = "") -> None:
-            """
-            写入一次上游调用的请求日志（调用一次谷歌 API 产生一条日志；
-            重试会在后续 attempt 各自再记一条，属于正常行为）。
-            """
-            # 请求体详细日志：命中配置错误码时写盘，数据库只存文件索引
-            request_log_file = await _record_request_body_detail(
-                status_code,
-                error_message,
-                log_entry,
-                url=target_url,
-                headers=auth_headers,
-                payload=final_payload,
-                response_body=last_error_body,
-                is_stream=True,
-            )
-
-            # 每条日志记录本次调用实际使用的凭证
-            await record_usage_log({
-                **log_entry,
-                "credential_email": current_file,
-                "status_code": status_code,
-                "success": success,
-                "use_time": time.time() - attempt_start_time,
-                "error_message": error_message[:500],
-                "request_log_file": request_log_file,
-                **usage_tokens,
-            })
-
+    async def wait(self, awaitable):
+        deadline = asyncio.timeout_at(self.deadline)
         try:
-            async for chunk in stream_post_async(
-                url=target_url,
-                body=final_payload,
-                native=native,
-                headers=auth_headers
-            ):
-                # 判断是否是Response对象
-                if isinstance(chunk, Response):
-                    status_code = chunk.status_code
-                    if success_recorded:
-                        await _log_stream_result(status_code, False, "Stream interrupted")
-                        yield chunk
-                        return
-                    last_error_response = chunk  # 记录最后一次错误
-
-                    # 缓存错误解析结果,避免重复decode
-                    error_body = None
-                    try:
-                        error_body = chunk.body.decode('utf-8') if isinstance(chunk.body, bytes) else str(chunk.body)
-                    except Exception:
-                        error_body = ""
-                    last_error_body = error_body or ""
-
-                    if _is_model_not_found_error(status_code):
-                        excluded_emails.add(current_file)
-                        await mark_credential_model_unavailable(current_file, model_name)
-                        await record_api_call_error(
-                            current_file, status_code, model_name=model_name,
-                            error_message=last_error_body,
-                        )
-                        await _log_stream_result(status_code, False, last_error_body)
-                        model_not_found = need_retry = True
-                        break
-
-                    # 重试与禁用各自按配置处理。
-                    if _is_retryable_status(status_code, RETRY_ERROR_CODES, DISABLE_ERROR_CODES):
-                        retry_failed_email = current_file
-                        log.warning(f"[ANTIGRAVITY STREAM] 流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
-
-                        # 解析冷却时间
-                        cooldown_until = None
-                        if (status_code == 429 or status_code == 503) and error_body:
-                            try:
-                                cooldown_until = await parse_and_log_cooldown(error_body)
-                            except Exception:
-                                pass
-
-                        # 记录错误并切换凭证
-                        await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                            error_message=error_body
-                        )
-                        # 本次上游调用产生一条日志（重试会再各记一条）
-                        await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
-
-                        # 检查是否应该重试
-                        should_retry = await handle_error_with_retry(
-                            status_code, current_file, retry_config["retry_enabled"],
-                            attempt, max_retries, retry_interval, RETRY_ERROR_CODES,
-                        )
-
-                        if should_retry and attempt < max_retries:
-                            # 禁用已写入后再选取，避免预热任务复用刚被禁用的凭证。
-                            if next_cred_task is None:
-                                next_cred_task = asyncio.create_task(_select_retry_credential(
-                                    model_name, session_key, excluded_emails, retry_failed_email,
-                                ))
-                            need_retry = True
-                            break  # 跳出内层循环，准备重试
-                        else:
-                            # 不重试，直接返回原始错误
-                            log.error(f"[ANTIGRAVITY STREAM] 达到最大重试次数或不应重试，返回原始错误")
-                            yield chunk
-                            return
-                    else:
-                        # 未配置的错误码直接返回。
-                        log.error(f"[ANTIGRAVITY STREAM] 流式请求失败，非重试错误码 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
-                        await record_api_call_error(current_file, status_code, None, model_name=model_name,
-                            error_message=error_body
-                        )
-                        await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
-                        yield chunk
-                        return
-                else:
-                    # 不是Response，说明是真流，直接yield返回
-                    # 只在第一个chunk时记录成功
-                    if not success_recorded:
-                        await record_api_call_success(current_file, model_name=model_name)
-                        success_recorded = True
-                        log.debug(f"[ANTIGRAVITY STREAM] 开始接收流式响应，模型: {model_name}")
-
-                    # 从流块中提取 token 用量（热路径优化）：
-                    # usageMetadata 几乎只出现在流尾块。先用低开销的子串探测，
-                    # 命中才做完整 JSON 解析，避免对每个 chunk 两次 json.loads
-                    if native is False and "usageMetadata" in chunk:
-                        extracted = extract_usage_tokens(chunk)
-                        if extracted:
-                            usage_tokens = extracted
-
-                    yield chunk
-
-            # 流式请求完成，检查结果
-            if success_recorded:
-                log.debug(f"[ANTIGRAVITY STREAM] 流式响应完成，模型: {model_name}")
-                await _log_stream_result(200, True)
-                return
-            elif not need_retry:
-                # 没有收到任何数据（空回复），需要重试
-                log.warning(f"[ANTIGRAVITY STREAM] 收到空回复，无任何内容，凭证: {current_file}")
-                await record_api_call_error(current_file, 200, None, model_name=model_name,
-                    error_message="Empty response from API"
-                )
-                # 本次上游调用（空回复）产生一条日志
-                await _log_stream_result(200, False, "Empty response from API")
-
-                if retry_config["retry_enabled"] and 500 in RETRY_ERROR_CODES and attempt < max_retries:
-                    need_retry = True
-                else:
-                    log.error(f"[ANTIGRAVITY STREAM] 空回复达到最大重试次数")
-                    yield Response(
-                        content=json.dumps({"error": "服务返回空回复"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
-                    return
-            
-            # 统一处理重试
-            if need_retry:
-                # 能力变化的分流不占用 429 重试次数；每个失配凭证最多试一次。
-                if model_not_found:
-                    if await refresh_credential_fast():
-                        continue
-                    yield last_error_response
-                    return
-
-                log.info(f"[ANTIGRAVITY STREAM] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
-
-                switched, next_cred_task = await _switch_credential_for_retry(
-                    next_cred_task=next_cred_task,
-                    retry_interval=retry_interval,
-                    refresh_credential_fast=refresh_credential_fast,
-                    apply_cred_result=apply_cred_result,
-                    log_prefix="[ANTIGRAVITY STREAM]",
-                )
-                if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
-                    log.error("[ANTIGRAVITY STREAM] 重试时无可用凭证或令牌")
-                    yield last_error_response or Response(
-                        content=json.dumps({"error": "当前无可用凭证"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
-                    return
-                attempt += 1
-                continue  # 重试
-
-        except GeneratorExit:
-            # 下游提前关闭了本生成器（转换器断流、抗截断续传、客户端断开等）。
-            # 已收到上游数据却未走到正常收尾时，补记一条成功日志，避免请求
-            # 日志丢失（issue #438）；GeneratorExit 不可吞，必须 re-raise
-            if success_recorded:
-                log.debug("[ANTIGRAVITY STREAM] 生成器被提前关闭，补记成功日志")
-                await _log_stream_result(200, True)
+            async with deadline:
+                return await awaitable
+        except TimeoutError as exc:
+            if deadline.expired():
+                raise GenerationDeadlineExceeded from exc
             raise
 
-        except Exception as e:
-            log.error(f"[ANTIGRAVITY STREAM] 流式请求异常: {e}, 凭证: {current_file}")
-            if (not success_recorded and retry_config["retry_enabled"]
-                    and 500 in RETRY_ERROR_CODES and attempt < max_retries):
-                log.info(f"[ANTIGRAVITY STREAM] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
-                # 本次上游调用（异常）产生一条日志
-                await _log_stream_result(500, False, f"异常: {e}")
-                await asyncio.sleep(retry_interval)
-                attempt += 1
-                continue
-            else:
-                # 所有重试都失败，返回最后一次的错误（如果有）
-                log.error(f"[ANTIGRAVITY STREAM] 所有重试均失败，最后异常: {e}")
-                await _log_stream_result(500, False, f"异常: {e}")
-                if last_error_response:
-                    yield last_error_response
+    async def configure(self):
+        if self.policy is None:
+            self.api_url = await get_antigravity_api_url()
+            retry = await get_retry_config()
+            self.remaining_retries = max(0, retry["max_retries"]) if retry["retry_enabled"] else 0
+            self.retry_interval = max(0.0, retry["retry_interval"])
+            self.policy = await ErrorPolicy.load()
+
+    async def retry(self, source: str | None, hint: float | None = None) -> bool:
+        if source is None or self.remaining_retries <= 0:
+            return False
+        delay = max(self.retry_interval, hint or 0.0) if source == "same" else self.retry_interval
+        if asyncio.get_running_loop().time() + delay >= self.deadline:
+            return False
+        self.remaining_retries -= 1
+        if delay:
+            await asyncio.sleep(delay)
+        return True
+
+
+def _gateway_error(status: int, message: str) -> Response:
+    return Response(json.dumps({"error": message}), status, media_type="application/json")
+
+
+async def _read_stream(context: GenerationContext, upstream):
+    try:
+        while True:
+            try:
+                chunk = await context.wait(anext(upstream))
+            except StopAsyncIteration:
+                return
+            yield chunk
+            if isinstance(chunk, Response):
+                return
+    finally:
+        await upstream.aclose()
+
+
+async def _generation(body, headers, log_ctx, context, *, streaming: bool, native: bool = False):
+    model_name = resolve_profile(body.get("model", "")).upstream
+    session_key = _derive_session_key(model_name, body)
+    log_entry = _base_log_entry(model_name, "", streaming, log_ctx)
+    last_error = None
+    retry_kind = None
+    failed_email = None
+    payload = None
+
+    try:
+        await context.wait(context.configure())
+        endpoint = "streamGenerateContent?alt=sse" if streaming else "generateContent"
+        url = f"{context.api_url}/v1internal:{endpoint}"
+        while True:
+            selected = await context.wait(_select_generation_credential(
+                context, model_name, session_key, retry_kind, failed_email,
+            ))
+            if selected is None:
+                if last_error is not None:
+                    yield last_error
                 else:
-                    # 如果没有记录到错误响应，返回500错误
-                    yield Response(
-                        content=json.dumps({"error": f"流式请求异常: {str(e)}"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
+                    failure = context.selection.terminal_failure if context.selection else None
+                    status = failure.status if failure else 503
+                    message = "Upstream credential check failed" if failure else "No verified credentials available"
+                    await record_usage_log({**log_entry, "status_code": status, "success": False,
+                                            "error_message": message})
+                    yield _gateway_error(status, message)
                 return
 
-    # 所有重试均已耗尽——每次上游调用均已各自记录日志，
-    # 这里不额外记录，直接返回最后一次的错误响应
-    log.error("[ANTIGRAVITY STREAM] 所有重试均失败")
-    if last_error_response:
-        yield last_error_response
-    else:
-        yield Response(
-            content=json.dumps({"error": "请求失败，所有重试均已耗尽"}),
-            status_code=429,
-            media_type="application/json"
-        )
-
-
-async def non_stream_request(
-    body: Dict[str, Any],
-    headers: Optional[Dict[str, str]] = None,
-    log_ctx: Optional[Dict[str, Any]] = None,
-) -> Response:
-    """
-    非流式请求函数
-
-    Args:
-        body: 请求体
-        headers: 额外的请求头
-        log_ctx: 请求日志上下文（api_format / client_ip / request_id）
-
-    Returns:
-        Response对象
-    """
-    model_name = resolve_profile(body.get("model", "")).upstream
-
-    # 请求日志：开始时间与基础条目（成功/失败均会记录一次）
-    log_entry = _base_log_entry(model_name, "", False, log_ctx)
-    log_start_time = time.time()
-
-    # 详细日志上下文（发往上游的 URL/请求头/请求体；请求派发前为空）
-    target_url = ""
-    auth_headers: Optional[Dict[str, str]] = None
-    final_payload: Dict[str, Any] = {}
-    last_error_body = ""  # 详细日志：最后一次的错误响应体
-    current_file = ""  # 当前使用的凭证（未获取前为空）
-    attempt_start_time = time.time()  # 本次上游调用开始时间（循环内每次重置）
-
-    async def _log_result(status_code: int, success: bool, response_content: Any = None, error_message: str = "") -> None:
-        """
-        写入一次上游调用的请求日志（调用一次谷歌 API 产生一条日志；
-        重试会在后续 attempt 各自再记一条，属于正常行为）。
-        """
-        # 请求体详细日志：命中配置错误码时写盘，数据库只存文件索引
-        request_log_file = await _record_request_body_detail(
-            status_code,
-            error_message,
-            log_entry,
-            url=target_url,
-            headers=auth_headers,
-            payload=final_payload,
-            response_body=last_error_body,
-            is_stream=False,
-        )
-
-        # usage_log 关闭时跳过 token 解析（避免无谓的整包 JSON 解析）
-        tokens = {}
-        if success and await get_usage_log_enabled():
-            tokens = extract_usage_tokens(response_content)
-        # 每条日志记录本次调用实际使用的凭证
-        await record_usage_log({
-            **log_entry,
-            "credential_email": current_file,
-            "status_code": status_code,
-            "success": success,
-            "use_time": time.time() - attempt_start_time,
-            "error_message": error_message[:500],
-            "request_log_file": request_log_file,
-            **tokens,
-        })
-
-    # 凭证亲和: 从请求内容派生会话 key
-    session_key = _derive_session_key(model_name, body)
-
-    # 1. 获取有效凭证
-    excluded_emails: set[str] = set()
-    cred_result = await get_valid_credential(
-        model_name=model_name, session_key=session_key, excluded_emails=excluded_emails
-    )
-
-    if not cred_result:
-        # 如果返回值是None，直接返回错误500
-        log.error("[ANTIGRAVITY] 当前无可用凭证")
-        await _log_result(500, False, error_message="当前无可用凭证")
-        return Response(
-            content=json.dumps({"error": "当前无可用凭证"}),
-            status_code=500,
-            media_type="application/json"
-        )
-
-    current_file, credential_data = cred_result
-    log_entry["credential_email"] = current_file
-    access_token = credential_data.get("access_token") or credential_data.get("token")
-    project_id = credential_data.get("project_id", "")
-
-    if not access_token:
-        log.error(f"[ANTIGRAVITY] No access token in credential: {current_file}")
-        # 记录失败日志（含涉及的凭证）
-        await _log_result(500, False, error_message="凭证中没有访问令牌")
-        return Response(
-            content=json.dumps({"error": "凭证中没有访问令牌"}),
-            status_code=500,
-            media_type="application/json"
-        )
-
-    # 2. 构建URL和请求头（端点来自配置，支持面板热更新）
-    target_url = f"{await get_antigravity_api_url()}/v1internal:generateContent"
-
-    auth_headers = build_antigravity_headers(access_token, headers, model_name)
-
-    # 构建 CLI 格式请求体
-    inner_request = body.get("request", body)
-    final_payload, _ = await wrap_cli_request(inner_request, model_name, project_id)
-
-    # 3. 调用post_async进行请求
-    retry_config = await get_retry_config()
-    max_retries = retry_config["max_retries"]
-    retry_interval = retry_config["retry_interval"]
-    RETRY_ERROR_CODES = retry_config["retry_error_codes"]
-
-    DISABLE_ERROR_CODES = await get_auto_ban_error_codes()  # 禁用凭证的错误码
-    last_error_response = None  # 记录最后一次的错误响应
-    next_cred_task = None  # 预热的下一个凭证任务
-    retry_failed_email: Optional[str] = None
-
-    # 内部函数：快速更新凭证(只更新token和project_id,避免重建整个请求)
-    async def refresh_credential_fast():
-        nonlocal current_file, access_token, auth_headers, project_id, final_payload
-        cred_result = await _select_retry_credential(
-            model_name, session_key, excluded_emails, retry_failed_email
-        )
-        if not cred_result:
-            return None
-        current_file, credential_data = cred_result
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token:
-            return None
-        # 只更新token和project_id,不重建整个headers和payload
-        auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
-        return True
-
-    def apply_cred_result(cred_result: Tuple[str, Dict[str, Any]]) -> bool:
-        nonlocal current_file, access_token, project_id, auth_headers, final_payload
-        current_file, credential_data = cred_result
-        if current_file in excluded_emails:
-            return False
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        project_id = credential_data.get("project_id", "")
-        if not access_token or not project_id:
-            return False
-        auth_headers["Authorization"] = f"Bearer {access_token}"
-        final_payload["project"] = project_id
-        return True
-
-    attempt = 0
-    while attempt <= max_retries:
-        retry_failed_email = None
-        need_retry = False  # 标记是否需要重试
-        attempt_start_time = time.time()  # 本次上游调用开始时间
-        
-        try:
-            response = await post_async(
-                url=target_url,
-                json=final_payload,
-                headers=auth_headers
-            )
-
-            status_code = response.status_code
-
-            # 成功
-            if status_code == 200:
-                # 检查是否为空回复
-                if not response.content or len(response.content) == 0:
-                    log.warning(f"[ANTIGRAVITY] 收到200响应但内容为空，凭证: {current_file}")
-                    
-                    # 记录错误
-                    await record_api_call_error(current_file, 200, None, model_name=model_name,
-                        error_message="Empty response from API"
-                    )
-                    # 本次上游调用（空回复）产生一条日志
-                    await _log_result(200, False, error_message="Empty response from API")
-                    
-                    if retry_config["retry_enabled"] and 500 in RETRY_ERROR_CODES and attempt < max_retries:
-                        need_retry = True
-                    else:
-                        log.error(f"[ANTIGRAVITY] 空回复达到最大重试次数")
-                        return Response(
-                            content=json.dumps({"error": "服务返回空回复"}),
-                            status_code=500,
-                            media_type="application/json"
-                        )
-                else:
-                    # 正常响应
-                    await record_api_call_success(current_file, model_name=model_name)
-                    await _log_result(200, True, response_content=response.content)
-                    return Response(
-                        content=response.content,
-                        status_code=200,
-                        headers=dict(response.headers)
-                    )
-
-            # 失败 - 记录最后一次错误
-            if status_code != 200:
-                last_error_response = Response(
-                    content=response.content,
-                    status_code=status_code,
-                    headers=dict(response.headers)
-                )
-
-                # 判断是否需要重试
-                # 缓存错误文本,避免重复解析
-                error_text = ""
-                try:
-                    error_text = response.text
-                except Exception:
-                    pass
-                last_error_body = error_text
-
-                if _is_model_not_found_error(status_code):
-                    excluded_emails.add(current_file)
-                    await mark_credential_model_unavailable(current_file, model_name)
-                    await record_api_call_error(
-                        current_file, status_code, model_name=model_name,
-                        error_message=error_text,
-                    )
-                    await _log_result(status_code, False, error_message=error_text)
-                    if await refresh_credential_fast():
-                        continue
-                    return last_error_response
-
-                if _is_retryable_status(status_code, RETRY_ERROR_CODES, DISABLE_ERROR_CODES):
-                    retry_failed_email = current_file
-                    log.warning(f"[ANTIGRAVITY] 非流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_text[:500] if error_text else '无'}")
-
-                    # 解析冷却时间
-                    cooldown_until = None
-                    if (status_code == 429 or status_code == 503) and error_text:
-                        try:
-                            cooldown_until = await parse_and_log_cooldown(error_text)
-                        except Exception:
-                            pass
-
-                    # 记录错误并切换凭证
-                    await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                        error_message=error_text
-                    )
-                    # 本次上游调用产生一条日志（重试会再各记一条）
-                    await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
-
-                    # 检查是否应该重试
-                    should_retry = await handle_error_with_retry(
-                        status_code, current_file, retry_config["retry_enabled"],
-                        attempt, max_retries, retry_interval, RETRY_ERROR_CODES,
-                    )
-
-                    if should_retry and attempt < max_retries:
-                        if next_cred_task is None:
-                            next_cred_task = asyncio.create_task(_select_retry_credential(
-                                model_name, session_key, excluded_emails, retry_failed_email,
-                            ))
-                        need_retry = True
-                    else:
-                        # 不重试，直接返回原始错误
-                        log.error(f"[ANTIGRAVITY] 达到最大重试次数或不应重试，返回原始错误")
-                        return last_error_response
-                else:
-                    # 未配置的错误码直接返回。
-                    log.error(f"[ANTIGRAVITY] 非流式请求失败，非重试错误码 (status={status_code}), 凭证: {current_file}, 响应: {error_text[:500] if error_text else '无'}")
-                    await record_api_call_error(current_file, status_code, None, model_name=model_name,
-                        error_message=error_text
-                    )
-                    await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
-                    return last_error_response
-            
-            # 统一处理重试
-            if need_retry:
-                log.info(f"[ANTIGRAVITY] 重试请求 (attempt {attempt + 2}/{max_retries + 1})...")
-
-                switched, next_cred_task = await _switch_credential_for_retry(
-                    next_cred_task=next_cred_task,
-                    retry_interval=retry_interval,
-                    refresh_credential_fast=refresh_credential_fast,
-                    apply_cred_result=apply_cred_result,
-                    log_prefix="[ANTIGRAVITY]",
-                )
-                if not switched:
-                    # 换凭证失败，本次未调用谷歌 API，不产生日志
-                    log.error("[ANTIGRAVITY] 重试时无可用凭证或令牌")
-                    return last_error_response or Response(
-                        content=json.dumps({"error": "当前无可用凭证"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
-                attempt += 1
-                continue  # 重试
-
-        except Exception as e:
-            log.error(f"[ANTIGRAVITY] 非流式请求异常: {e}, 凭证: {current_file}")
-            if retry_config["retry_enabled"] and 500 in RETRY_ERROR_CODES and attempt < max_retries:
-                log.info(f"[ANTIGRAVITY] 异常后重试 (attempt {attempt + 2}/{max_retries + 1})...")
-                # 本次上游调用（异常）产生一条日志
-                await _log_result(500, False, error_message=f"异常: {e}")
-                await asyncio.sleep(retry_interval)
-                attempt += 1
-                continue
+            email, credential = selected
+            context.last_email = email
+            token = credential.get("access_token") or credential.get("token")
+            project = credential.get("project_id", "")
+            auth = build_antigravity_headers(token, headers, model_name)
+            if payload is None:
+                payload, _ = await context.wait(wrap_cli_request(body.get("request", body), model_name, project))
             else:
-                # 所有重试都失败，返回最后一次的错误（如果有）或500错误
-                log.error(f"[ANTIGRAVITY] 所有重试均失败，最后异常: {e}")
-                await _log_result(500, False, error_message=f"异常: {e}")
-                if last_error_response:
-                    return last_error_response
-                else:
-                    return Response(
-                        content=json.dumps({"error": f"非流式请求异常: {str(e)}"}),
-                        status_code=500,
-                        media_type="application/json"
-                    )
+                payload["project"] = project
+            started = time.time()
+            sent = False
+            error_response = None
+            error_text = ""
+            local_error = None
+            tokens = {}
 
-    # 所有重试都失败——每次上游调用均已各自记录日志，
-    # 这里不额外记录，直接返回最后一次的原始错误
-    log.error("[ANTIGRAVITY] 所有重试均失败")
-    if last_error_response:
-        return last_error_response
-    else:
-        return Response(
-            content=json.dumps({"error": "所有重试均失败"}),
-            status_code=500,
-            media_type="application/json"
-        )
+            async def log_attempt(status, success, message="", response_body=""):
+                detail_path = await _record_request_body_detail(
+                    status, message, log_entry, url=url, headers=auth, payload=payload,
+                    response_body=response_body, is_stream=streaming,
+                )
+                await record_usage_log({**log_entry, "credential_email": email,
+                                        "status_code": status, "success": success,
+                                        "use_time": time.time() - started, "error_message": message[:500],
+                                        "request_log_file": detail_path, **tokens})
+
+            if streaming:
+                try:
+                    async with aclosing(_read_stream(context, stream_post_async(
+                        url=url, body=payload, native=native, headers=auth,
+                    ))) as chunks:
+                        async for chunk in chunks:
+                            if isinstance(chunk, Response):
+                                error_response = chunk
+                                break
+                            if not sent:
+                                await record_api_call_success(email, model_name=model_name,
+                                                              previous_credential=credential)
+                            sent = True
+                            if not native and "usageMetadata" in chunk:
+                                tokens.update(extract_usage_tokens(chunk))
+                            yield chunk
+                except (GeneratorExit, asyncio.CancelledError):
+                    if sent:
+                        await log_attempt(200, True)
+                    raise
+                except GenerationDeadlineExceeded:
+                    await log_attempt(504, False, "Request deadline exceeded")
+                    raise
+                except Exception as exc:
+                    log.warning(f"Generation stream failed: {type(exc).__name__}")
+                    local_error = "Upstream stream interrupted" if sent else "Upstream stream failed"
+                if error_response is None and local_error is None:
+                    if sent:
+                        await log_attempt(200, True)
+                        return
+                    local_error = "Empty response from API"
+            else:
+                try:
+                    upstream = await context.wait(post_async(url=url, json=payload, headers=auth))
+                except GenerationDeadlineExceeded:
+                    await log_attempt(504, False, "Request deadline exceeded")
+                    raise
+                except Exception as exc:
+                    log.warning(f"Generation request failed: {type(exc).__name__}")
+                    local_error = "Upstream request failed"
+                else:
+                    if upstream.status_code != 200:
+                        error_response = Response(upstream.content, upstream.status_code, dict(upstream.headers))
+                    elif upstream.content:
+                        await record_api_call_success(email, model_name=model_name, previous_credential=credential)
+                        if await get_usage_log_enabled():
+                            tokens.update(extract_usage_tokens(upstream.content))
+                        await log_attempt(200, True)
+                        yield Response(upstream.content, 200, dict(upstream.headers))
+                        return
+                    else:
+                        local_error = "Empty response from API"
+
+            retry_hint = None
+            if error_response is not None:
+                status = error_response.status_code
+                error_text = error_response.body.decode("utf-8", errors="replace")
+                failure = parse_upstream_failure("generation", status, error_text, error_response.headers)
+                action = context.policy.action("generation", failure)
+                if context.api_url == await get_antigravity_api_url():
+                    await record_api_call_error(email, status, failure.quota_reset_at, model_name=model_name,
+                                                error_message=error_text, previous_credential=credential)
+                if action.disable:
+                    await _disable_current_credential(email, credential, None, context.api_url)
+                await log_attempt(status, False, error_text or f"HTTP {status}", error_text)
+                last_error = error_response
+                retry_kind, retry_hint = action.retry, failure.retry_after
+            else:
+                # This is a local transport/protocol failure, not an upstream status match.
+                await log_attempt(500, False, local_error)
+                last_error = _gateway_error(500, local_error)
+                retry_kind = "same" if context.policy.retry_transport_failure else None
+
+            if sent or not await context.wait(context.retry(retry_kind, retry_hint)):
+                yield last_error
+                return
+            failed_email = email
+            if retry_kind == "switch":
+                context.excluded.add(email)
+    except GenerationDeadlineExceeded:
+        yield _gateway_error(504, "Request deadline exceeded")
+
+
+async def _disable_current_credential(email, credential, status, api_url):
+    if api_url == await get_antigravity_api_url():
+        database = await get_database()
+        await database.disable_credential_if_current(email, credential, status)
+
+
+async def _select_generation_credential(context, model_name, session_key, retry_kind, failed_email):
+    if context.selection is None:
+        context.selection = CredentialSelection(model_name, context.api_url, policy=context.policy)
+    kwargs = dict(model_name=model_name, session_key=session_key, selection=context.selection)
+    if retry_kind == "same":
+        return await get_valid_credential(**kwargs, preferred_email=failed_email, only_preferred=True,
+                                          excluded_emails=context.excluded)
+    excluded = context.excluded | ({failed_email} if retry_kind == "legacy" else set())
+    selected = await get_valid_credential(**kwargs, preferred_email=context.last_email,
+                                          excluded_emails=excluded)
+    if selected is None and retry_kind == "legacy":
+        selected = await get_valid_credential(**kwargs, preferred_email=failed_email, only_preferred=True,
+                                              excluded_emails=context.excluded)
+    return selected
+
+
+async def stream_request(body: Dict[str, Any], native: bool = False,
+                         headers: Optional[Dict[str, str]] = None, log_ctx: Optional[Dict[str, Any]] = None,
+                         *, context: GenerationContext | None = None):
+    async with aclosing(_generation(body, headers, log_ctx, context or GenerationContext(),
+                                    streaming=True, native=native)) as result:
+        async for item in result:
+            yield item
+
+
+async def non_stream_request(body: Dict[str, Any], headers: Optional[Dict[str, str]] = None,
+                             log_ctx: Optional[Dict[str, Any]] = None) -> Response:
+    async with aclosing(_generation(body, headers, log_ctx, GenerationContext(), streaming=False)) as result:
+        return await anext(result)
 
 
 # ==================== 模型和配额查询 ====================
@@ -1144,7 +645,8 @@ def _is_listable_model(model_id: str) -> bool:
 
 
 async def fetch_credential_models(
-    access_token: str, project_id: str = "", api_url: Optional[str] = None
+    access_token: str, project_id: str = "", api_url: Optional[str] = None,
+    *, on_failure=None,
 ) -> Optional[List[str]]:
     """查询指定凭证的真实模型能力；失败返回 None，成功的空列表仍为空集合。"""
     if not access_token:
@@ -1158,7 +660,10 @@ async def fetch_credential_models(
             timeout=15.0,
         )
         if response.status_code != 200:
-            log.error(f"[ANTIGRAVITY] Failed to fetch models ({response.status_code}): {response.text[:500]}")
+            log.warning(f"[ANTIGRAVITY] Failed to fetch models ({response.status_code})")
+            if on_failure is not None:
+                await on_failure(parse_upstream_failure("discovery", response.status_code,
+                                                       response.content, response.headers))
             return None
         data = response.json()
         models = data.get("models") if isinstance(data, dict) else None
@@ -1178,22 +683,31 @@ async def fetch_credential_models(
 
 
 # 只管理正在运行的刷新任务，不保存模型能力结果。
-_model_refresh_tasks: Dict[Tuple[str, str], asyncio.Task] = {}
-_model_refresh_forced: set[Tuple[str, str]] = set()
+_model_refresh_tasks: dict[tuple, asyncio.Task] = {}
+_model_refresh_forced: set[tuple] = set()
 _model_refresh_semaphore = asyncio.Semaphore(8)
 
 
 async def refresh_credential_models(
     email: str, credential_data: Optional[Dict[str, Any]] = None,
     *, force: bool = True, api_url: Optional[str] = None,
+    policy: ErrorPolicy | None = None, apply_policy: bool = True,
+    probe_deadline: float | None = None, on_failure=None,
 ) -> Optional[List[str]]:
-    """统一 token 校验、能力查询、过滤、落库和 Paid 更新。"""
+    """统一 token 校验、模型能力查询、过滤和落库。"""
     api_url = api_url or await get_antigravity_api_url()
     database = await get_database()
     snapshot = await database.get_credential_models_info(email, api_url)
     if snapshot is None:
         return None
-    key = (email, snapshot["models_context"])
+    if probe_deadline is not None:
+        async with asyncio.timeout_at(probe_deadline):
+            return await _refresh_credential_models(
+                email, database, api_url, None, policy, apply_policy,
+                force=force, probe_deadline=probe_deadline, on_failure=on_failure,
+            )
+    key = (email, snapshot["models_context"], snapshot["credential_data"].get("_credential_identity"),
+           apply_policy, id(policy))
     task = _model_refresh_tasks.get(key)
     if task is not None and task.done():
         _finish_model_refresh(key, task)
@@ -1201,7 +715,7 @@ async def refresh_credential_models(
     if force:
         _model_refresh_forced.add(key)
     if task is None:
-        task = asyncio.create_task(_refresh_credential_models(email, database, api_url, key))
+        task = asyncio.create_task(_refresh_credential_models(email, database, api_url, key, policy, apply_policy))
         _model_refresh_tasks[key] = task
         task.add_done_callback(lambda completed: _finish_model_refresh(key, completed))
     return await asyncio.shield(task)
@@ -1213,34 +727,78 @@ def _finish_model_refresh(key, completed):
         _model_refresh_forced.discard(key)
 
 
-async def _refresh_credential_models(email, database, api_url: str, key):
+async def _refresh_credential_models(email, database, api_url: str, key, policy, apply_policy,
+                                     *, force=False, probe_deadline=None, on_failure=None):
     async with _model_refresh_semaphore:
         # 排队后重读数据库，复用其他进程刚写入的结果。
         snapshot = await database.get_credential_models_info(email, api_url)
         if snapshot is None:
             return None
         credential_data = snapshot["credential_data"]
-        force = key in _model_refresh_forced
+        force = force or key in _model_refresh_forced
         if not force and not snapshot["needs_refresh"] and not await should_refresh_token(credential_data):
             return snapshot["supported_models"]
         if not force and snapshot["models_retry_after"] and snapshot["models_retry_after"] > time.time():
             return None
+        if apply_policy:
+            policy = policy or await ErrorPolicy.load()
         if await should_refresh_token(credential_data):
-            credential_data = await refresh_token(dict(credential_data), email)
+            if not apply_policy:
+                return None
+            token = oauth_refresh_policy.set(policy)
+            try:
+                credential_data = await refresh_token(dict(credential_data), email)
+            finally:
+                oauth_refresh_policy.reset(token)
             if credential_data is None:
-                await database.save_credential_models(email, snapshot, None, None)
+                await database.save_credential_models(email, snapshot, None)
                 return None
             snapshot = await database.get_credential_models_info(email, api_url)
             if snapshot is None:
                 return None
             credential_data = snapshot["credential_data"]
-        models = await fetch_credential_models(
-            credential_data["access_token"], credential_data["project_id"], api_url,
-        )
+        failure = None
+
+        async def capture_failure(value):
+            nonlocal failure
+            failure = value
+
+        deadline = probe_deadline or asyncio.get_running_loop().time() + 15
+        retry = await get_retry_config() if apply_policy else None
+        retries = max(0, retry["max_retries"]) if retry and retry["retry_enabled"] else 0
+        try:
+            async with asyncio.timeout_at(deadline):
+                while True:
+                    failure = None
+                    models = await fetch_credential_models(
+                        credential_data["access_token"], credential_data["project_id"], api_url,
+                        on_failure=capture_failure,
+                    )
+                    if failure is None or not apply_policy:
+                        break
+                    action = policy.matched_action("discovery", failure)
+                    if action is None:
+                        break
+                    if action.disable:
+                        await _disable_current_credential(email, credential_data, failure.status, api_url)
+                    # Discovery is bound to this credential; the selector handles switching.
+                    delay = max(retry["retry_interval"], failure.retry_after or 0)
+                    if action.disable or action.retry != "same" or not retries or (
+                        asyncio.get_running_loop().time() + delay >= deadline
+                    ):
+                        if on_failure is not None:
+                            on_failure(failure, action)
+                        break
+                    retries -= 1
+                    await asyncio.sleep(delay)
+        except TimeoutError:
+            models = None
         # API 配置在请求期间变化时，不写入旧端点的结果。
         if api_url != await get_antigravity_api_url():
             return None
-        if not await database.save_credential_models(email, snapshot, models, get_model_paid_status(models)):
+        if models is None and not apply_policy:
+            return None
+        if not await database.save_credential_models(email, snapshot, models):
             return None
         if models is None:
             return None

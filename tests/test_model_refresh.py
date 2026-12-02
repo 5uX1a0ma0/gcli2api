@@ -68,7 +68,7 @@ async def test_account_upgrade_is_discovered_on_demand(env, trigger):
     else:
         assert (await call_api(False)).status_code == 200
     state = await env.db.get_credential_state(email)
-    assert state["paid"] is True
+    assert state["supported_models"] == sorted([OLD_CLAUDE, NEW_CLAUDE])
     assert len(env.upstream.probes) == 2
 
 
@@ -97,10 +97,9 @@ async def test_complete_union_beyond_twenty_credentials_has_global_probe_limit(e
 
 
 @pytest.mark.parametrize("field", ["access_token", "project_id", "api_url"])
-async def test_failed_new_context_does_not_route_old_capabilities_or_erase_paid(env, field):
+async def test_failed_new_context_does_not_route_old_capabilities(env, field):
     email, data = await env.add("old", [NEW_CLAUDE])
     await manager.get_credential_model_ids(email, data)
-    before = await env.db.get_credential_state(email)
     env.upstream.models["old"] = None
     if field == "api_url":
         config._config_cache["antigravity_api_url"] = "https://changed.test"
@@ -112,8 +111,6 @@ async def test_failed_new_context_does_not_route_old_capabilities_or_erase_paid(
     after = await env.db.get_credential_state(email)
     assert after["supported_models"] is None
     assert after["models_checked_at"] is None
-    assert after["paid"] is before["paid"] is True
-    assert after["paid_checked_at"] == before["paid_checked_at"]
     assert (await env.db.get_credentials_summary())["items"][0]["supported_models"] is None
     assert await api.fetch_available_models() == []
     assert len(env.upstream.probes) == 2
@@ -150,7 +147,6 @@ async def test_late_probe_cannot_overwrite_new_context(env, monkeypatch, field):
     release.set()
     assert await pending is None
     assert (await env.db.get_credential_state(email))["supported_models"] == [NEW_CLAUDE]
-    assert (await env.db.get_credential_state(email))["paid"] is True
 
 
 async def test_late_token_refresh_does_not_overwrite_reimported_credential(env, monkeypatch):
@@ -249,33 +245,32 @@ async def test_failure_cannot_overwrite_another_workers_success(env):
     await manager.get_credential_model_ids(email, data)
     earlier = await env.db.get_credential_models_info(email)
     newer = await env.db.get_credential_models_info(email)
-    assert await env.db.save_credential_models(email, newer, [NEW_CLAUDE], True)
-    assert not await env.db.save_credential_models(email, earlier, None, None)
+    assert await env.db.save_credential_models(email, newer, [NEW_CLAUDE])
+    assert not await env.db.save_credential_models(email, earlier, None)
     state = await env.db.get_credential_state(email)
     assert state["supported_models"] == [NEW_CLAUDE]
-    assert state["paid"] is True and state["models_retry_after"] is None
+    assert state["models_retry_after"] is None
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_direct_api_alias_generates_and_bans_real_upstream_id(env, stream):
+async def test_direct_api_alias_uses_real_upstream_id_without_banning_it(env, stream):
     real = "claude-opus-4-6-thinking"
     email, _ = await env.add("token", [real])
     env.upstream.outcomes["token"] = [(404, NOT_FOUND_ERROR)]
     body = {"model": "claude-opus-4-6", "request": {"contents": []}}
     assert (await call_api(stream, body)).status_code == 404
     assert env.upstream.generated[0][1]["model"] == real
-    assert await env.db.get_disabled_model_ids(email) == {real}
-    assert await api.fetch_available_models() == []
+    assert not await env.db.get_disabled_model_ids(email)
+    assert {model["id"] for model in await api.fetch_available_models()} == {body["model"], real}
 
 
-async def test_manual_refresh_bypasses_backoff_and_updates_paid(env):
+async def test_manual_refresh_bypasses_backoff_and_updates_capabilities(env):
     email, data = await env.add("token", None)
     await manager.get_credential_model_ids(email, data)
     env.upstream.models["token"] = {NEW_CLAUDE: {}}
     assert await manager.get_credential_model_ids(email, data) is None
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=panel_app()), base_url="http://panel.test") as client:
         result = await client.post(f"/creds/refresh-models/{email}")
-        assert result.json()["paid"] is True
         assert result.json()["supported_models"] == [NEW_CLAUDE]
         assert result.json()["models_checked_at"] is not None
     assert len(env.upstream.probes) == 2
@@ -293,32 +288,40 @@ async def test_batch_refresh_handles_empty_and_failed_results_independently(env)
     assert (await env.db.get_credential_state(empty))["models_checked_at"] is not None
 
 
-async def test_three_failed_token_checks_do_not_hide_fourth_candidate(env, monkeypatch):
+async def test_known_fourth_candidate_precedes_expired_unknowns(env, monkeypatch):
     for index in range(3):
         email, data = await env.add(f"expired-{index}", [FLASH])
         data["expiry"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         await env.db.store_credential(email, data)
-    fourth, _ = await env.add("fourth", [FLASH])
+    fourth, data = await env.add("fourth", [FLASH])
+    assert await manager.get_credential_model_ids(fourth, data) == {FLASH}
     monkeypatch.setattr(manager, "refresh_token", AsyncMock(return_value=None))
-    monkeypatch.setattr(storage.random, "choice", lambda rows: rows[0])
+    monkeypatch.setattr(manager.random, "shuffle", lambda rows: None)
     assert (await manager.get_valid_credential(FLASH))[0] == fourth
-    assert manager.refresh_token.await_count == 3
+    manager.refresh_token.assert_not_awaited()
     assert [probe[1] for probe in env.upstream.probes] == ["fourth"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_removing_last_model_then_refreshing_never_restores_route(env, stream):
+async def test_model_route_changes_only_after_successful_discovery(env, stream):
     email, _ = await env.add("last", [NEW_CLAUDE])
     env.upstream.outcomes["last"] = [(404, NOT_FOUND_ERROR)]
     assert (await call_api(stream)).status_code == 404
-    assert (await env.db.get_credential_state(email))["supported_models"] == []
+    state = await env.db.get_credential_state(email)
+    assert state["supported_models"] == [NEW_CLAUDE]
+    assert state["model_cooldowns"] == {}
+    assert not await env.db.get_disabled_model_ids(email)
+    env.upstream.models["last"] = {}
     assert await api.refresh_credential_models(email) == []
     assert await manager.get_valid_credential(NEW_CLAUDE) is None
     assert await api.fetch_available_models() == []
+    env.upstream.models["last"] = {NEW_CLAUDE: {}}
+    assert await api.refresh_credential_models(email) == [NEW_CLAUDE]
+    assert (await manager.get_valid_credential(NEW_CLAUDE))[0] == email
     assert len(env.upstream.generated) == 1
 
 
-async def test_separate_process_ban_is_immediately_visible(env):
+async def test_separate_process_legacy_ban_is_archived_but_ignored_for_routing(env):
     email, data = await env.add("token", [NEW_CLAUDE, FLASH])
     await manager.get_credential_model_ids(email, data)
     script = """import asyncio
@@ -333,9 +336,10 @@ asyncio.run(main())
 """
     completed = subprocess.run([sys.executable, "-c", script, email, NEW_CLAUDE], capture_output=True, text=True, timeout=15)
     assert completed.returncode == 0, completed.stderr
-    assert await manager.get_credential_model_ids(email, data) == {FLASH}
-    assert await manager.get_valid_credential(NEW_CLAUDE) is None
-    assert {model["id"] for model in await api.fetch_available_models()} == {FLASH}
+    assert await env.db.get_disabled_model_ids(email) == {NEW_CLAUDE}
+    assert await manager.get_credential_model_ids(email, data) == {NEW_CLAUDE, FLASH}
+    assert (await manager.get_valid_credential(NEW_CLAUDE))[0] == email
+    assert {model["id"] for model in await api.fetch_available_models()} == {NEW_CLAUDE, FLASH}
     assert len(env.upstream.probes) == 1
 
 
@@ -377,40 +381,59 @@ async def test_capability_column_migration_preserves_legacy_state(env, monkeypat
         data = {"access_token": "legacy", "refresh_token": "legacy-refresh", "project_id": "legacy-project"}
         await database.store_credential(email, data)
         await database.update_credential_state(email, {
-            "paid": True, "paid_checked_at": 1234, "tier": "ultra", "disabled": True,
+            "tier": "ultra", "disabled": True,
             "error_codes": [403], "supported_models": [NEW_CLAUDE],
         })
         await database.disable_credential_model(email, NEW_CLAUDE)
         await database.set_config("legacy-option", "retained")
+        await database.set_config("free_account_priority_enabled", True)
         await database.insert_usage_log({"credential_email": email, "status_code": 403})
         async with database._engine.begin() as connection:
-            for column in ("models_context", "models_checked_at", "models_retry_after"):
+            # 模拟包含已移除字段的旧数据库，迁移只删除这些推断标记。
+            await connection.execute(storage.text("ALTER TABLE antigravity_credentials ADD COLUMN paid BOOLEAN"))
+            await connection.execute(storage.text("ALTER TABLE antigravity_credentials ADD COLUMN paid_checked_at DOUBLE PRECISION"))
+            await connection.execute(storage.text(
+                "UPDATE antigravity_credentials SET paid = :paid, paid_checked_at = :checked WHERE email = :email"
+            ), {"paid": True, "checked": 1234.0, "email": email})
+            for column in ("models_context", "models_checked_at", "models_retry_after", "credential_revision"):
                 await connection.execute(storage.text(f"ALTER TABLE antigravity_credentials DROP COLUMN {column}"))
         await database.close()
         await database.initialize()
         state = await database.get_credential_state(email)
-        assert state["paid"] is True and state["paid_checked_at"] == 1234
+        assert "paid" not in state and "paid_checked_at" not in state
         assert state["tier"] == "ultra" and state["disabled"] is True
         assert state["error_codes"] == [403]
         assert state["models_checked_at"] is None and state["supported_models"] is None
         assert await database.get_disabled_model_ids(email) == {NEW_CLAUDE}
         assert await database.get_config("legacy-option") == "retained"
+        assert "free_account_priority_enabled" not in await database.get_all_config()
+        assert (await database.get_credential(email))["access_token"] == "legacy"
+        async with database._engine.connect() as connection:
+            columns = await connection.run_sync(lambda conn: {
+                item["name"] for item in storage.inspect(conn).get_columns("antigravity_credentials")
+            })
+        assert not {"paid", "paid_checked_at"} & columns
+        assert {"models_context", "models_checked_at", "models_retry_after", "credential_revision"} <= columns
         async with database.session() as session:
             assert await session.scalar(storage.select(storage.UsageLog.credential_email).where(
                 storage.UsageLog.credential_email == email,
             )) == email
-        # 验证迁移后的条件能力更新、上下文过期和持久禁用在两种后端均生效。
+        # 迁移后能力按新上下文更新，旧禁用记录仅保留归档。
         snapshot = await database.get_credential_models_info(email)
-        assert await database.save_credential_models(email, snapshot, [NEW_CLAUDE, FLASH], True)
-        assert (await database.get_credential_state(email))["supported_models"] == [FLASH]
+        assert await database.save_credential_models(email, snapshot, [NEW_CLAUDE, FLASH])
+        assert (await database.get_credential_state(email))["supported_models"] == sorted([NEW_CLAUDE, FLASH])
         await database.update_credential_state(email, {"disabled": False})
         assert (await database.get_next_available_credential(FLASH))[0] == email
-        assert await database.get_next_available_credential(NEW_CLAUDE) is None
+        assert (await database.get_next_available_credential(NEW_CLAUDE))[0] == email
         data["access_token"] = "replacement"
         await database.store_credential(email, data)
         assert (await database.get_credential_state(email))["supported_models"] is None
-        assert not await database.save_credential_models(email, snapshot, [NEW_CLAUDE], True)
+        assert not await database.save_credential_models(email, snapshot, [NEW_CLAUDE])
         assert await database.get_disabled_model_ids(email) == {NEW_CLAUDE}
+        await database.close()
+        await database.initialize()
+        assert await database.get_disabled_model_ids(email) == {NEW_CLAUDE}
+        assert (await database.get_credential(email))["access_token"] == "replacement"
     finally:
         if database is not env.db:
             await database.close()

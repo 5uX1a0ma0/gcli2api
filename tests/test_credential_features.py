@@ -209,7 +209,7 @@ async def test_deduplication_preview_uses_actual_owner_and_keeps_database_unchan
     assert "refresh:" not in response.text and "test-client-secret" not in response.text
 
 
-async def test_deduplication_preserves_winner_state_and_merges_account_restrictions(feature_env):
+async def test_deduplication_merges_cooldowns_but_preserves_archived_legacy_bans(feature_env):
     alias = "alias@example.test"
     owner = "owner@example.test"
     await feature_env.add(alias, owner)
@@ -217,7 +217,7 @@ async def test_deduplication_preserves_winner_state_and_merges_account_restricti
     await feature_env.add("other@example.test", "other@example.test")
     until = time.time() + 3600
     await feature_env.db.update_credential_state(owner, {
-        "error_codes": [429], "paid": False, "paid_checked_at": 12345,
+        "error_codes": [429],
         "model_cooldowns": {"gemini": until}, "tier": "ultra",
     })
     await feature_env.db.update_credential_state(alias, {
@@ -241,10 +241,11 @@ async def test_deduplication_preserves_winner_state_and_merges_account_restricti
     assert response.status_code == 200 and response.json()["removed_count"] == 1
     assert await feature_env.db.list_credentials() == [owner, "other@example.test"]
     after = await feature_env.db.get_credential_state(owner)
-    for key in ("disabled", "error_codes", "paid", "paid_checked_at", "tier", "project_id"):
+    for key in ("disabled", "error_codes", "tier", "project_id"):
         assert after[key] == before[key]
     assert after["model_cooldowns"] == {"gemini": until + 500, "claude_gpt": until + 1000}
-    assert await feature_env.db.get_disabled_model_ids(owner) == {"model-one", "model-two"}
+    assert await feature_env.db.get_disabled_model_ids(owner) == {"model-one"}
+    assert await feature_env.db.get_disabled_model_ids(alias) == {"model-two"}
     assert (await feature_env.db.get_credential(owner))["access_token"] == f"verified:refresh:{owner}"
     assert after["models_checked_at"] is None and after["supported_models"] is None
     async with feature_env.db.session() as session:

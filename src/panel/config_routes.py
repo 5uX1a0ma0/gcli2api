@@ -18,6 +18,15 @@ from .utils import get_env_locked_keys
 
 # 创建路由器
 router = APIRouter(prefix="/config", tags=["config"])
+_UPSTREAM_RULES_KEY = "upstream_error_rules"
+_LEGACY_UPSTREAM_CODE_KEYS = ("auto_ban_error_codes", "retry_error_codes")
+
+
+def _get_config_env_locked_keys() -> set[str]:
+    locked = get_env_locked_keys()
+    if config.get_upstream_error_rules_env(warn=False) is None:
+        locked.discard(_UPSTREAM_RULES_KEY)
+    return locked
 
 
 @router.get("/get")
@@ -40,10 +49,15 @@ async def get_config(token: str = Depends(verify_panel_token)):
 
         # 自动封禁配置
         current_config["auto_ban_enabled"] = await config.get_auto_ban_enabled()
-        current_config["auto_ban_error_codes"] = await config.get_auto_ban_error_codes()
+
+        upstream_rules = await config.get_upstream_error_rules()
+        if upstream_rules is not None:
+            current_config[_UPSTREAM_RULES_KEY] = upstream_rules
+        for key, codes in zip(_LEGACY_UPSTREAM_CODE_KEYS, await config.get_legacy_upstream_error_codes()):
+            if codes is not None:
+                current_config[key] = sorted(codes)
 
         # 自动重试配置（保留原配置键名）
-        current_config["retry_error_codes"] = await config.get_retry_error_codes()
         current_config["retry_429_max_retries"] = await config.get_retry_429_max_retries()
         current_config["retry_429_enabled"] = await config.get_retry_429_enabled()
         current_config["retry_429_interval"] = await config.get_retry_429_interval()
@@ -72,7 +86,6 @@ async def get_config(token: str = Depends(verify_panel_token)):
 
         # 凭证选择模式
         current_config["credential_select_mode"] = await config.get_credential_select_mode()
-        current_config["free_account_priority_enabled"] = await config.get_free_account_priority_enabled()
 
         # 服务器配置
         current_config["host"] = await config.get_server_host()
@@ -85,13 +98,13 @@ async def get_config(token: str = Depends(verify_panel_token)):
         storage_config = await database.get_all_config()
 
         # 获取环境变量锁定的配置键
-        env_locked_keys = get_env_locked_keys()
+        env_locked_keys = _get_config_env_locked_keys()
 
         # 合并存储系统配置（不覆盖环境变量）
         for key, value in storage_config.items():
             if key not in env_locked_keys and key not in (
                 config.PROMPT_REWRITE_KEYS | config.LEGACY_PROMPT_REWRITE_KEYS
-            ):
+            ) and key not in (*_LEGACY_UPSTREAM_CODE_KEYS, _UPSTREAM_RULES_KEY, "auto_ban_enabled"):
                 current_config[key] = value
 
         # 返回同一份有效配置及旧别名，避免旧数据库字段覆盖迁移/环境变量结果。
@@ -105,7 +118,11 @@ async def get_config(token: str = Depends(verify_panel_token)):
             "sensitive_words": [name for name, _ in rewrite.rules],
         })
 
-        return JSONResponse(content={"config": current_config, "env_locked": list(env_locked_keys)})
+        return JSONResponse(content={
+            "config": current_config,
+            "env_locked": list(env_locked_keys),
+            "upstream_error_rule_defaults": config.DEFAULT_UPSTREAM_ERROR_RULES,
+        })
 
     except Exception as e:
         log.error(f"获取配置失败: {e}")
@@ -118,6 +135,11 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
     try:
 
         new_config = dict(request.config)
+        # 旧面板提交的已移除配置不再写回数据库。
+        new_config.pop("free_account_priority_enabled", None)
+        env_locked_keys = _get_config_env_locked_keys()
+        if _UPSTREAM_RULES_KEY in env_locked_keys:
+            new_config.pop(_UPSTREAM_RULES_KEY, None)
 
         # 新字段在同一请求中优先；旧入口仍可保存，但只写入新字段。
         if "prompt_rewrite_enabled" not in new_config and "sensitive_words_enabled" in new_config:
@@ -135,6 +157,15 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         log.debug(f"收到的配置数据: {list(new_config.keys())}")
 
         # 验证配置项
+        if new_config.get(_UPSTREAM_RULES_KEY) is not None:
+            try:
+                new_config[_UPSTREAM_RULES_KEY] = config.validate_upstream_error_rules(new_config[_UPSTREAM_RULES_KEY])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if "auto_ban_enabled" in new_config and not isinstance(new_config["auto_ban_enabled"], bool):
+            raise HTTPException(status_code=400, detail="自动封禁开关必须是布尔值")
+
         for key, label in (
             ("auto_ban_error_codes", "自动封禁错误码"),
             ("retry_error_codes", "自动重试错误码"),
@@ -255,10 +286,6 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
             if mode not in ("random", "cache", "sticky"):
                 raise HTTPException(status_code=400, detail="凭证选择模式必须是 random / cache / sticky")
 
-        if "free_account_priority_enabled" in new_config:
-            if not isinstance(new_config["free_account_priority_enabled"], bool):
-                raise HTTPException(status_code=400, detail="免费账户优先开关必须是布尔值")
-
         # 验证服务器配置
         if "host" in new_config:
             if not isinstance(new_config["host"], str) or not new_config["host"].strip():
@@ -280,9 +307,6 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
             if not isinstance(new_config["panel_password"], str):
                 raise HTTPException(status_code=400, detail="控制面板密码必须是字符串")
 
-        # 获取环境变量锁定的配置键
-        env_locked_keys = get_env_locked_keys()
-
         database = await get_database()
         storage_config = await database.get_all_config()
         # 惰性迁移：首次保存其他配置时也写入未被环境变量锁定的新字段。
@@ -299,7 +323,10 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         # 直接写入数据库
         for key, value in new_config.items():
             if key not in env_locked_keys:
-                await database.set_config(key, value)
+                if key == _UPSTREAM_RULES_KEY and value is None:
+                    await database.delete_config(key)
+                else:
+                    await database.set_config(key, value)
                 if key in ("api_password", "panel_password"):
                     log.debug(f"设置{key}字段为: {value}")
 

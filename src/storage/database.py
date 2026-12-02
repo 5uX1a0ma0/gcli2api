@@ -12,6 +12,7 @@ import random
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
@@ -26,6 +27,7 @@ from sqlalchemy import (
     inspect,
     select,
     text,
+    update,
 )
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -56,6 +58,7 @@ class AntigravityCredential(Base):
     client_secret: Mapped[str] = mapped_column(Text, default="")
     project_id: Mapped[str] = mapped_column(Text, default="")
     expiry: Mapped[str] = mapped_column(Text, default="")
+    credential_revision: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
     # 状态字段
     disabled: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -75,10 +78,6 @@ class AntigravityCredential(Base):
     # tier 状态 (free/pro/ultra)
     tier: Mapped[Optional[str]] = mapped_column(String(32), default="pro")
 
-    # Paid 识别结果；时间戳区分尚未查询与已查询但无法识别。
-    paid: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
-    paid_checked_at: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-
     # 时间戳
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
     updated_at: Mapped[float] = mapped_column(Float, default=time.time, onupdate=time.time)
@@ -89,7 +88,7 @@ class AntigravityCredential(Base):
 
 
 class DisabledCredentialModel(Base):
-    """永久禁用的凭证模型；同邮箱凭证更新或重新导入时保留记录。"""
+    """旧版永久禁用记录，仅保留供回滚；当前路由和列表不读取此表。"""
     __tablename__ = "disabled_credential_models"
 
     email: Mapped[str] = mapped_column(String(320), primary_key=True)
@@ -174,11 +173,36 @@ def _row_to_credential_dict(row: AntigravityCredential) -> Dict[str, Any]:
     }
 
 
+CREDENTIAL_IDENTITY_KEY = "_credential_identity"
+
+
+def _credential_identity(row: AntigravityCredential) -> tuple[int, float, str | None]:
+    return row.id, row.created_at, row.credential_revision
+
+
+def _credential_identity_conditions(previous: Dict[str, Any]):
+    row_id, created_at, revision = previous[CREDENTIAL_IDENTITY_KEY]
+    return (
+        AntigravityCredential.id == row_id,
+        AntigravityCredential.created_at == created_at,
+        AntigravityCredential.credential_revision == revision,
+    )
+
+
+def _optional_identity_conditions(previous: Optional[Dict[str, Any]]):
+    if previous is None:
+        return ()
+    if CREDENTIAL_IDENTITY_KEY not in previous:
+        return (AntigravityCredential.id.is_(None),)
+    return _credential_identity_conditions(previous)
+
+
 def _credential_deduplication_snapshot(row: AntigravityCredential) -> Dict[str, Any]:
     """去重快照仅用散列对外标识，凭证明文留在服务端。"""
     snapshot = {
         "id": row.id,
         "email": row.email,
+        CREDENTIAL_IDENTITY_KEY: _credential_identity(row),
         "credential_data": _row_to_credential_dict(row),
         "disabled": bool(row.disabled),
         "model_cooldowns": row.model_cooldowns,
@@ -230,13 +254,13 @@ async def _models_api_url(api_url: Optional[str] = None) -> str:
     return await get_antigravity_api_url()
 
 
-def _models_info(row, api_url: str, disabled_models=frozenset()) -> Dict[str, Any]:
+def _models_info(row, api_url: str, *, now: Optional[float] = None) -> Dict[str, Any]:
     context = credential_models_context(api_url, {"access_token": row.access_token, "project_id": row.project_id})
     same_context = row.models_context == context
     models = _load_json(row.supported_models, [])
     known = same_context and row.models_checked_at is not None and isinstance(models, list)
-    effective = sorted({m for m in models if isinstance(m, str) and m} - disabled_models) if known else None
-    now = time.time()
+    effective = sorted({m for m in models if isinstance(m, str) and m}) if known else None
+    now = time.time() if now is None else now
     fresh = known and now < row.models_checked_at + MODEL_CAPABILITY_TTL
     backoff = same_context and row.models_retry_after is not None and now < row.models_retry_after
     return {
@@ -254,6 +278,10 @@ def _credential_supports_model(info: Dict[str, Any], model_name: Optional[str]) 
     if info["needs_refresh"] or info["supported_models"] is None:
         return None
     return model_name in info["supported_models"]
+
+
+def _model_cooldown_active(model_cooldowns: Optional[str], group: Optional[str], now: float) -> bool:
+    return bool(group and _load_json(model_cooldowns, {}).get(group, 0) > now)
 
 
 # ====================== 数据库管理器 ======================
@@ -377,6 +405,13 @@ class Database:
 
         Base.metadata.create_all(sync_conn)
 
+        # 移除旧版能力推断标记，保留凭证、模型能力和回滚用的旧禁用记录。
+        existing_columns = {c["name"] for c in inspect(sync_conn).get_columns(table_name)}
+        for legacy_column in ("paid", "paid_checked_at"):
+            if legacy_column in existing_columns:
+                sync_conn.execute(text(f"ALTER TABLE {table_name} DROP COLUMN {legacy_column}"))
+        sync_conn.execute(delete(ConfigItem).where(ConfigItem.key == "free_account_priority_enabled"))
+
     async def close(self) -> None:
         if self._engine:
             await self._engine.dispose()
@@ -437,6 +472,7 @@ class Database:
                 row.client_secret = client_secret
                 row.project_id = project_id
                 row.expiry = expiry
+                row.credential_revision = uuid4().hex
                 if tier:
                     row.tier = tier
                 if isinstance(supported_models, list):
@@ -453,6 +489,7 @@ class Database:
                     client_secret=client_secret,
                     project_id=project_id,
                     expiry=expiry,
+                    credential_revision=uuid4().hex,
                     tier=tier or "pro",
                     supported_models=_dump_json(supported_models) if isinstance(supported_models, list) else "[]",
                     last_success=time.time(),
@@ -463,13 +500,17 @@ class Database:
     async def update_credential_token(self, email: str, previous: Dict[str, Any],
                                       refreshed: Dict[str, Any]) -> bool:
         """OAuth 刷新只条件更新令牌，避免旧刷新覆盖刚导入的新凭证。"""
+        if CREDENTIAL_IDENTITY_KEY not in previous:
+            return False
         values = {"access_token": refreshed["access_token"], "expiry": refreshed["expiry"],
+                  "refresh_token": refreshed["refresh_token"], "credential_revision": uuid4().hex,
                   "updated_at": time.time()}
         if previous["access_token"] != refreshed["access_token"]:
             values.update(models_context=None, models_checked_at=None, models_retry_after=None)
         async with self.session() as s:
             result = await s.execute(AntigravityCredential.__table__.update().where(
                 AntigravityCredential.email == email,
+                *_credential_identity_conditions(previous),
                 AntigravityCredential.access_token == previous["access_token"],
                 AntigravityCredential.refresh_token == previous["refresh_token"],
                 AntigravityCredential.project_id == previous["project_id"],
@@ -479,12 +520,16 @@ class Database:
     async def disable_credential_if_current(self, email: str, previous: Dict[str, Any],
                                             error_code: Optional[int] = None) -> bool:
         """仅禁用确实失效的凭证上下文，不影响刚重新导入的新令牌。"""
-        values = {"disabled": True, "updated_at": time.time()}
+        if CREDENTIAL_IDENTITY_KEY not in previous:
+            return False
+        values = {"disabled": True, "credential_revision": uuid4().hex, "updated_at": time.time()}
         if error_code is not None:
             values.update(error_codes=_dump_json([error_code]), error_messages="{}")
         async with self.session() as s:
             result = await s.execute(AntigravityCredential.__table__.update().where(
                 AntigravityCredential.email == email,
+                *_credential_identity_conditions(previous),
+                AntigravityCredential.disabled.is_(False),
                 AntigravityCredential.access_token == previous["access_token"],
                 AntigravityCredential.refresh_token == previous["refresh_token"],
                 AntigravityCredential.project_id == previous["project_id"],
@@ -492,14 +537,19 @@ class Database:
             return result.rowcount == 1
 
     async def get_credential(
-        self, email: str
+        self, email: str, *, with_identity: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """获取凭证数据"""
         async with self.session() as s:
             row = await s.scalar(
                 select(AntigravityCredential).where(AntigravityCredential.email == email)
             )
-            return _row_to_credential_dict(row) if row else None
+            if row is None:
+                return None
+            data = _row_to_credential_dict(row)
+            if with_identity:
+                data[CREDENTIAL_IDENTITY_KEY] = _credential_identity(row)
+            return data
 
     async def list_credentials(self) -> List[str]:
         """列出所有凭证 email（创建顺序）"""
@@ -555,9 +605,6 @@ class Database:
                         != verified[email]["snapshot"]["fingerprint"]):
                     raise ValueError("凭证已变化，请重新扫描后再去重")
 
-            disabled_models = (await s.scalars(
-                select(DisabledCredentialModel).where(DisabledCredentialModel.email.in_(affected))
-            )).all()
             for group in groups:
                 keep_email = group["keep_email"]
                 members = [keep_email, *group["duplicate_emails"]]
@@ -568,7 +615,7 @@ class Database:
 
                 keep_snapshot = verified[keep_email]["snapshot"]
                 conditions = [
-                    AntigravityCredential.id == keep_snapshot["id"],
+                    *_credential_identity_conditions(keep_snapshot),
                     AntigravityCredential.email == keep_email,
                     AntigravityCredential.disabled == keep_snapshot["disabled"],
                     AntigravityCredential.model_cooldowns == keep_snapshot["model_cooldowns"],
@@ -588,26 +635,18 @@ class Database:
                         **verified[keep_email]["credential_data"],
                         **capability_updates,
                         model_cooldowns=_dump_json(cooldowns),
+                        credential_revision=uuid4().hex,
                         updated_at=time.time(),
                     )
                 )
                 if result.rowcount != 1:
                     raise ValueError("保留凭证已变化，请重新扫描后再去重")
 
-                existing_models = {
-                    row.model_name for row in disabled_models if row.email == keep_email
-                }
-                for row in disabled_models:
-                    if row.email in members and row.model_name not in existing_models:
-                        s.add(DisabledCredentialModel(
-                            email=keep_email, model_name=row.model_name, created_at=row.created_at,
-                        ))
-                        existing_models.add(row.model_name)
-
+                # 旧模型禁用记录无外键，保留在原邮箱，不随凭证去重而迁移。
                 for email in group["duplicate_emails"]:
                     snapshot = verified[email]["snapshot"]
                     result = await s.execute(delete(AntigravityCredential).where(
-                        AntigravityCredential.id == snapshot["id"],
+                        *_credential_identity_conditions(snapshot),
                         AntigravityCredential.email == email,
                         AntigravityCredential.disabled == snapshot["disabled"],
                         AntigravityCredential.model_cooldowns == snapshot["model_cooldowns"],
@@ -619,76 +658,78 @@ class Database:
                     removed.append(email)
         return removed
 
-    async def get_next_available_credential(
-        self, model_name: Optional[str] = None, excluded_emails: Optional[set[str]] = None,
-        exclude_paid: bool = False, api_url: Optional[str] = None,
-        exclude_emails: Optional[Set[str]] = None,
-    ) -> Optional[Tuple[str, Dict[str, Any]]]:
-        """先过滤禁用、冷却和永久禁用，再优先明确支持模型的凭证。"""
-        api_url = await _models_api_url(api_url)
-        excluded = set(excluded_emails or ()) | set(exclude_emails or ())
+    async def get_model_candidate_snapshot(
+        self, model_name: str, api_url: str,
+    ) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
+        """单次查询返回明确支持和能力未知的候选；凭证字典只供内部选取使用。"""
         cd_group = get_cooldown_group(model_name) if model_name else None
         async with self.session() as s:
-            # 仅读取上下文与路由所需字段，不加载 refresh token 等凭证明文。
             rows = (await s.execute(select(
                 AntigravityCredential.email, AntigravityCredential.model_cooldowns,
-                AntigravityCredential.paid, AntigravityCredential.supported_models,
+                AntigravityCredential.supported_models,
                 AntigravityCredential.models_checked_at, AntigravityCredential.models_context,
                 AntigravityCredential.models_retry_after, AntigravityCredential.access_token,
-                AntigravityCredential.project_id,
+                AntigravityCredential.project_id, AntigravityCredential.refresh_token,
+                AntigravityCredential.client_id, AntigravityCredential.client_secret,
+                AntigravityCredential.expiry,
             ).where(AntigravityCredential.disabled.is_(False)).order_by(AntigravityCredential.id))).all()
-            banned_emails = set(await s.scalars(select(DisabledCredentialModel.email).where(
-                DisabledCredentialModel.model_name == model_name,
-            ))) if model_name else set()
-            matched, unknown = [], []
-            for row in rows:
-                if row.email in excluded or row.email in banned_emails:
-                    continue
-                if cd_group and _load_json(row.model_cooldowns, {}).get(cd_group, 0) > time.time():
-                    continue
-                info = _models_info(row, api_url)
-                if exclude_paid and row.paid is True and not info["needs_refresh"]:
-                    continue
-                support = _credential_supports_model(info, model_name)
-                if support is True:
-                    matched.append(row)
-                elif support is None:
-                    unknown.append(row)
-            pool = matched or unknown
-            if exclude_paid:
-                pool = [row for row in pool if row.paid is False] or pool
-            if not pool:
-                return None
-            picked_email = random.choice(pool)[0]
+        now = time.time()
+        matched, unknown = [], []
+        for row in rows:
+            if _model_cooldown_active(row.model_cooldowns, cd_group, now):
+                continue
+            support = _credential_supports_model(_models_info(row, api_url, now=now), model_name)
+            if support is True:
+                matched.append((row.email, _row_to_credential_dict(row)))
+            elif support is None:
+                unknown.append((row.email, _row_to_credential_dict(row)))
+        return matched, unknown
+
+    async def get_model_candidate_by_email(
+        self, email: str, model_name: str | None, api_url: str,
+    ) -> tuple[dict, bool | None] | None:
+        """一次读取当前可用凭证和能力三态；无记录、禁用或冷却时整体返回 None。"""
+        cd_group = get_cooldown_group(model_name) if model_name else None
+        async with self.session() as s:
             row = await s.scalar(select(AntigravityCredential).where(
-                AntigravityCredential.email == picked_email,
+                AntigravityCredential.email == email, AntigravityCredential.disabled.is_(False),
             ))
-            return (row.email, _row_to_credential_dict(row)) if row and not row.disabled else None
+            now = time.time()
+            if row is None or _model_cooldown_active(row.model_cooldowns, cd_group, now):
+                return None
+            support = _credential_supports_model(_models_info(row, api_url, now=now), model_name)
+            data = _row_to_credential_dict(row)
+            data[CREDENTIAL_IDENTITY_KEY] = _credential_identity(row)
+            return data, support
+
+    async def get_next_available_credential(
+        self, model_name: Optional[str] = None, excluded_emails: Optional[set[str]] = None,
+        api_url: Optional[str] = None,
+        exclude_emails: Optional[Set[str]] = None,
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """先过滤禁用和冷却，再优先明确支持模型的凭证。"""
+        api_url = await _models_api_url(api_url)
+        excluded = set(excluded_emails or ()) | set(exclude_emails or ())
+        matched, unknown = await self.get_model_candidate_snapshot(model_name or "", api_url)
+        pool = [row for row in matched if row[0] not in excluded] or [
+            row for row in unknown if row[0] not in excluded
+        ]
+        if not pool:
+            return None
+        picked_email = random.choice(pool)[0]
+        return await self.get_available_credential_by_email(picked_email, model_name, api_url)
 
     async def get_available_credential_by_email(
-        self, email: str, model_name: Optional[str] = None, exclude_paid: bool = False,
+        self, email: str, model_name: Optional[str] = None,
         api_url: Optional[str] = None, exclude_emails: Optional[Set[str]] = None,
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
-        api_url = await _models_api_url(api_url)
         if not email or email in (exclude_emails or ()):
             return None
-        async with self.session() as s:
-            row = await s.scalar(select(AntigravityCredential).where(AntigravityCredential.email == email))
-            if not row or row.disabled:
-                return None
-            if model_name:
-                banned = await s.scalar(select(DisabledCredentialModel.model_name).where(
-                    DisabledCredentialModel.email == email, DisabledCredentialModel.model_name == model_name,
-                ))
-                cd_group = get_cooldown_group(model_name)
-                if banned or _load_json(row.model_cooldowns, {}).get(cd_group, 0) > time.time():
-                    return None
-            info = _models_info(row, api_url)
-            if exclude_paid and row.paid is True and not info["needs_refresh"]:
-                return None
-            if _credential_supports_model(info, model_name) is False:
-                return None
-            return row.email, _row_to_credential_dict(row)
+        api_url = await _models_api_url(api_url)
+        candidate = await self.get_model_candidate_by_email(email, model_name, api_url)
+        if candidate is None or candidate[1] is False:
+            return None
+        return email, candidate[0]
 
     async def get_credential_models_info(self, email: str, api_url: Optional[str] = None):
         """返回数据库能力和刷新快照，包含成功空列表。"""
@@ -697,19 +738,18 @@ class Database:
             row = await s.scalar(select(AntigravityCredential).where(AntigravityCredential.email == email))
             if row is None:
                 return None
-            disabled = frozenset(await s.scalars(select(DisabledCredentialModel.model_name).where(
-                DisabledCredentialModel.email == email,
-            )))
             return {
-                **_models_info(row, api_url, disabled),
-                "credential_data": _row_to_credential_dict(row),
+                **_models_info(row, api_url),
+                "credential_data": {
+                    **_row_to_credential_dict(row), CREDENTIAL_IDENTITY_KEY: _credential_identity(row),
+                },
                 "id": row.id, "created_at": row.created_at,
                 "stored_models_checked_at": row.models_checked_at,
             }
 
     async def save_credential_models(self, email: str, snapshot: Dict[str, Any],
-                                     models: Optional[List[str]], paid: Optional[bool]) -> bool:
-        """条件更新防止旧 token/project 的探测覆盖新凭证；失败保留 Paid 和同上下文能力。"""
+                                     models: Optional[List[str]]) -> bool:
+        """条件更新防止旧 token/project 的探测覆盖新凭证；失败保留同上下文能力。"""
         data = snapshot["credential_data"]
         now = time.time()
         values = {
@@ -718,20 +758,18 @@ class Database:
             "updated_at": now,
         }
         if models is not None:
-            values.update(supported_models=_dump_json(models), models_checked_at=now,
-                          paid=paid, paid_checked_at=now)
+            values.update(supported_models=_dump_json(models), models_checked_at=now)
         else:
             # 不同 API 上下文的旧能力不能伪装为当前上下文的成功结果。
             values["models_checked_at"] = snapshot["models_checked_at"]
         async with self.session() as s:
             conditions = [
-                AntigravityCredential.email == email, AntigravityCredential.id == snapshot["id"],
-                AntigravityCredential.created_at == snapshot["created_at"],
+                AntigravityCredential.email == email, *_credential_identity_conditions(data),
                 AntigravityCredential.access_token == data["access_token"],
                 AntigravityCredential.project_id == data["project_id"],
             ]
             if models is None:
-                # 其他进程刚查到的成功能力和 Paid 不能被更早的失败覆盖。
+                # 其他进程刚查到的成功能力不能被更早的失败覆盖。
                 conditions.append(AntigravityCredential.models_checked_at == snapshot["stored_models_checked_at"])
             result = await s.execute(AntigravityCredential.__table__.update().where(*conditions).values(**values))
             return result.rowcount == 1
@@ -739,11 +777,11 @@ class Database:
     # ---------- 状态管理 ----------
 
     async def update_credential_state(
-        self, email: str, state_updates: Dict[str, Any]
+        self, email: str, state_updates: Dict[str, Any], *, previous_credential=None,
     ) -> bool:
         """更新凭证状态字段"""
         json_fields = {"error_codes", "error_messages", "model_cooldowns", "supported_models"}
-        float_fields = {"last_success", "paid_checked_at", "models_checked_at", "models_retry_after"}
+        float_fields = {"last_success", "models_checked_at", "models_retry_after"}
         str_fields = {"tier", "project_id", "models_context"}
         bool_fields = {"disabled"}
         async with self.session() as s:
@@ -755,8 +793,6 @@ class Database:
                     values[key] = float(value) if value is not None else None
                 elif key in str_fields:
                     values[key] = value
-                elif key == "paid":
-                    values[key] = bool(value) if value is not None else None
                 elif key in bool_fields:
                     values[key] = bool(value)
             if not values:
@@ -767,10 +803,13 @@ class Database:
                 ))
                 if values["project_id"] != current_project:
                     values.update(models_context=None, models_checked_at=None, models_retry_after=None)
+            if "project_id" in values or "disabled" in values:
+                values["credential_revision"] = uuid4().hex
             values["updated_at"] = time.time()
             result = await s.execute(
                 AntigravityCredential.__table__.update()
-                .where(AntigravityCredential.email == email)
+                .where(AntigravityCredential.email == email,
+                       *_optional_identity_conditions(previous_credential))
                 .values(**values)
             )
             return result.rowcount > 0
@@ -786,11 +825,8 @@ class Database:
             )
             if not row:
                 return {}
-            disabled_models = frozenset(await s.scalars(select(DisabledCredentialModel.model_name).where(
-                DisabledCredentialModel.email == email,
-            )))
             return {
-                **_models_info(row, api_url, disabled_models),
+                **_models_info(row, api_url),
                 "disabled": bool(row.disabled),
                 "error_codes": _load_json(row.error_codes, []),
                 "last_success": row.last_success or time.time(),
@@ -798,8 +834,6 @@ class Database:
                 "model_cooldowns": _load_json(row.model_cooldowns, {}),
                 "tier": row.tier or "pro",
                 "project_id": row.project_id or "",
-                "paid": row.paid,
-                "paid_checked_at": row.paid_checked_at,
             }
 
     async def get_all_credential_states(self) -> Dict[str, Dict[str, Any]]:
@@ -808,17 +842,12 @@ class Database:
         current_time = time.time()
         async with self.session() as s:
             rows = (await s.scalars(select(AntigravityCredential))).all()
-            bans = (await s.execute(select(DisabledCredentialModel.email, DisabledCredentialModel.model_name))).all()
-            disabled_by_email = {}
-            for email, model in bans:
-                disabled_by_email.setdefault(email, set()).add(model)
             states = {}
             for row in rows:
                 cooldowns = _load_json(row.model_cooldowns, {})
                 cooldowns = {k: v for k, v in cooldowns.items() if v > current_time}
                 states[row.email] = {
-                    **_models_info(row, api_url, disabled_by_email.get(row.email, set())),
-                    "paid": row.paid, "paid_checked_at": row.paid_checked_at,
+                    **_models_info(row, api_url, now=current_time),
                     "disabled": bool(row.disabled),
                     "error_codes": _load_json(row.error_codes, []),
                     "last_success": row.last_success or time.time(),
@@ -849,7 +878,6 @@ class Database:
         error_code_filter: Optional[str] = None,
         cooldown_filter: Optional[str] = None,
         tier_filter: Optional[str] = None,
-        paid_filter: Optional[str] = None,
     ) -> Dict[str, Any]:
         """凭证摘要（分页 + 状态筛选，内存过滤）"""
         api_url = await _models_api_url()
@@ -881,10 +909,6 @@ class Database:
                     except ValueError:
                         filter_int = None
 
-            bans = (await s.execute(select(DisabledCredentialModel.email, DisabledCredentialModel.model_name))).all()
-            disabled_by_email = {}
-            for email, model in bans:
-                disabled_by_email.setdefault(email, set()).add(model)
             summaries = []
             for row in rows:
                 error_codes = _load_json(row.error_codes, [])
@@ -892,12 +916,6 @@ class Database:
                 active_cooldowns = {k: v for k, v in cooldowns.items() if v > current_time}
 
                 if filter_none and error_codes:
-                    continue
-                if paid_filter == "paid" and row.paid is not True:
-                    continue
-                if paid_filter == "non_paid" and row.paid is not False:
-                    continue
-                if paid_filter == "unknown" and row.paid is not None:
                     continue
                 if filter_value is not None:
                     match = False
@@ -915,7 +933,7 @@ class Database:
                     if not match:
                         continue
 
-                info = _models_info(row, api_url, disabled_by_email.get(row.email, set()))
+                info = _models_info(row, api_url, now=current_time)
                 summary = {
                     "email": row.email,
                     "disabled": bool(row.disabled),
@@ -926,8 +944,6 @@ class Database:
                     "models_checked_at": info["models_checked_at"],
                     "tier": row.tier or "pro",
                     "project_id": row.project_id or "",
-                    "paid": row.paid,
-                    "paid_checked_at": row.paid_checked_at,
                 }
                 if tier_filter and tier_filter in ("free", "pro", "ultra"):
                     if summary["tier"] != tier_filter:
@@ -981,10 +997,10 @@ class Database:
                 }
             return {"email": email, "error_codes": [], "error_messages": []}
 
-    # ---------- 模型永久禁用 ----------
+    # ---------- 旧版模型永久禁用（仅存档，不用于路由） ----------
 
     async def disable_credential_model(self, email: str, model_name: str) -> None:
-        """原子追加模型禁用记录；并发或重复写入不会覆盖其他模型。"""
+        """仅用于写入旧版记录（如测试迁移），不改变凭证可用状态。"""
         insert = postgresql_insert if self._backend_type == "postgresql" else sqlite_insert
         statement = insert(DisabledCredentialModel).values(
             email=email, model_name=model_name
@@ -993,7 +1009,7 @@ class Database:
             await s.execute(statement)
 
     async def get_disabled_model_ids(self, email: str) -> frozenset[str]:
-        """直接查询持久禁用记录，使其他进程写入的禁用立即参与分流。"""
+        """查询旧版存档记录；不能用于可用性判断。"""
         async with self.session() as s:
             models = await s.scalars(
                 select(DisabledCredentialModel.model_name)
@@ -1008,23 +1024,33 @@ class Database:
         email: str,
         model_name: str,
         cooldown_until: Optional[float],
+        *, previous_credential=None,
     ) -> bool:
         """设置/清除模型的冷却时间（按家族分组：image / argon / gemini / claude_gpt / 其他原名）"""
         cd_group = get_cooldown_group(model_name)
-        async with self.session() as s:
-            row = await s.scalar(
-                select(AntigravityCredential).where(AntigravityCredential.email == email)
-            )
-            if not row:
-                return False
-            cooldowns = _load_json(row.model_cooldowns, {})
-            if cooldown_until is None:
-                cooldowns.pop(cd_group, None)
-            else:
-                cooldowns[cd_group] = cooldown_until
-            row.model_cooldowns = _dump_json(cooldowns)
-            row.updated_at = time.time()
-            return True
+        while True:
+            async with self.session() as s:
+                row = await s.scalar(
+                    select(AntigravityCredential).where(AntigravityCredential.email == email,
+                                                         *_optional_identity_conditions(previous_credential))
+                )
+                if not row:
+                    return False
+                previous = row.model_cooldowns
+                cooldowns = _load_json(previous, {})
+                if cooldown_until is None:
+                    cooldowns.pop(cd_group, None)
+                else:
+                    # 迟到的短退避不能缩短已经记录的配额重置时间。
+                    cooldowns[cd_group] = max(cooldowns.get(cd_group, 0), cooldown_until)
+                result = await s.execute(update(AntigravityCredential).where(
+                    AntigravityCredential.id == row.id,
+                    AntigravityCredential.model_cooldowns == previous,
+                    *_optional_identity_conditions(previous_credential),
+                ).values(model_cooldowns=_dump_json(cooldowns), updated_at=time.time()))
+                if result.rowcount:
+                    return True
+            # 同一账号的并发请求可能更新另一家族的冷却，重读后合并，避免覆盖。
 
     async def clear_all_model_cooldowns(self, email: str) -> bool:
         """清除某凭证的所有模型冷却"""
@@ -1039,38 +1065,45 @@ class Database:
             return True
 
     async def record_success(
-        self, email: str, model_name: Optional[str] = None
+        self, email: str, model_name: Optional[str] = None, *, previous_credential=None,
     ) -> None:
-        """成功调用后的条件写入（清除错误 + 该模型家族的CD）"""
+        """成功调用后的条件写入；保留并发错误设置的有效冷却。"""
         async with self.session() as s:
             row = await s.scalar(
-                select(AntigravityCredential).where(AntigravityCredential.email == email)
+                select(AntigravityCredential).where(AntigravityCredential.email == email,
+                                                     *_optional_identity_conditions(previous_credential))
             )
             if not row:
                 return
-            changed = False
+            now = time.time()
+            values = {}
             if _load_json(row.error_codes, []):
-                row.error_codes = "[]"
-                row.error_messages = "{}"
-                row.last_success = time.time()
-                row.updated_at = time.time()
-                changed = True
+                values.update(error_codes="[]", error_messages="{}", last_success=now)
             if model_name:
                 cd_group = get_cooldown_group(model_name)
                 cooldowns = _load_json(row.model_cooldowns, {})
-                if cd_group in cooldowns:
+                # 成功可能来自 429 之前已在途的请求，只能清理已经到期的冷却。
+                if cd_group in cooldowns and cooldowns[cd_group] <= now:
                     cooldowns.pop(cd_group)
-                    row.model_cooldowns = _dump_json(cooldowns)
-                    row.updated_at = time.time()
-                    changed = True
-            if changed:
-                log.debug(f"Recorded success for {email} (model={model_name})")
+                    values["model_cooldowns"] = _dump_json(cooldowns)
+            if values:
+                # 读取后若有新的错误/冷却写入，旧成功不应覆盖它们。
+                result = await s.execute(update(AntigravityCredential).where(
+                    AntigravityCredential.id == row.id,
+                    AntigravityCredential.updated_at == row.updated_at,
+                    AntigravityCredential.model_cooldowns == row.model_cooldowns,
+                    *_optional_identity_conditions(previous_credential),
+                ).values(**values, updated_at=now))
+                if result.rowcount:
+                    log.debug(f"Recorded success for {email} (model={model_name})")
 
     # ---------- 配置管理（内存缓存） ----------
 
     async def _load_config_cache(self) -> None:
         async with self.session() as s:
             rows = (await s.scalars(select(ConfigItem))).all()
+            # 重新初始化时，数据库中已删除的配置也必须从内存移除。
+            self._config_cache.clear()
             for item in rows:
                 try:
                     self._config_cache[item.key] = json.loads(item.value)

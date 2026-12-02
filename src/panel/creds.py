@@ -11,6 +11,7 @@ import time
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Response
 from fastapi.responses import JSONResponse
 
@@ -19,12 +20,14 @@ from src.credential_manager import (
     add_credential,
     remove_credential,
     set_cred_disabled,
+    should_refresh_token,
 )
 from src.models import (
     CredFileActionRequest,
     CredFileBatchActionRequest
 )
-from src.storage.database import get_database
+from src.storage.database import CREDENTIAL_IDENTITY_KEY, get_database
+from src.upstream_errors import parse_upstream_failure
 from src.utils import (
     verify_panel_token,
     ANTIGRAVITY_USER_AGENT,
@@ -39,6 +42,7 @@ from src.api.antigravity import (
 from src.httpx_client import post_async
 from src.google_oauth_api import (
     Credentials,
+    TokenError,
     fetch_project_id_and_tier,
     get_user_email,
 )
@@ -328,7 +332,6 @@ async def upload_credentials_common( files: List[UploadFile] ) -> JSONResponse:
 async def get_creds_status_common(
     offset: int, limit: int, status_filter: str,
     error_code_filter: str = None, cooldown_filter: str = None, tier_filter: str = None,
-    paid_filter: str = None,
 ) -> JSONResponse:
     """获取凭证状态"""
     if offset < 0:
@@ -341,8 +344,6 @@ async def get_creds_status_common(
         raise HTTPException(status_code=400, detail="cooldown_filter 只能是 all、in_cooldown 或 no_cooldown")
     if tier_filter and tier_filter not in ["all", "free", "pro", "ultra"]:
         raise HTTPException(status_code=400, detail="tier_filter 只能是 all、free、pro 或 ultra")
-    if paid_filter and paid_filter not in ["all", "paid", "non_paid", "unknown"]:
-        raise HTTPException(status_code=400, detail="paid_filter 只能是 all、paid、non_paid 或 unknown")
 
     database = await get_database()
     result = await database.get_credentials_summary(
@@ -352,7 +353,6 @@ async def get_creds_status_common(
         error_code_filter=error_code_filter if error_code_filter and error_code_filter != "all" else None,
         cooldown_filter=cooldown_filter if cooldown_filter and cooldown_filter != "all" else None,
         tier_filter=tier_filter if tier_filter and tier_filter != "all" else None,
-        paid_filter=paid_filter if paid_filter and paid_filter != "all" else None,
     )
 
     return JSONResponse(content={
@@ -476,7 +476,6 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         "subscription_tier": subscription_tier,
         "supported_models": supported_models,
         "models_checked_at": model_state.get("models_checked_at"),
-        "paid": model_state.get("paid"),
         "message": "检验成功！已解除禁用状态、清除错误码并同步模型列表",
     })
 
@@ -508,8 +507,7 @@ async def get_creds_status(
     status_filter: str = "all",
     error_code_filter: str = "all",
     cooldown_filter: str = "all",
-    tier_filter: str = "all",
-    paid_filter: str = "all"):
+    tier_filter: str = "all"):
     """获取凭证状态（轻量级摘要，支持分页和状态筛选）"""
     try:
         return await get_creds_status_common(
@@ -517,34 +515,12 @@ async def get_creds_status(
             error_code_filter=error_code_filter,
             cooldown_filter=cooldown_filter,
             tier_filter=tier_filter,
-            paid_filter=paid_filter,
         )
     except HTTPException:
         raise
     except Exception as e:
         log.error(f"获取凭证状态失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/model-status/{email}")
-async def get_credential_model_status(
-    email: str, token: str = Depends(verify_panel_token), refresh: bool = False
-):
-    """复用已保存的 Paid 结果；显式刷新时才重新查询模型能力。"""
-    database = await get_database()
-    credential_data = await database.get_credential(email)
-    if not credential_data:
-        raise HTTPException(status_code=404, detail="凭证不存在")
-
-    state = await database.get_credential_state(email)
-    if (state.get("paid_checked_at") is not None or state.get("paid") is not None) and not refresh:
-        return JSONResponse(content={"email": email, "paid": state.get("paid")})
-    try:
-        await refresh_credential_models(email, force=refresh)
-    except Exception as e:
-        log.warning(f"识别凭证模型能力失败 {email}: {e}")
-    state = await database.get_credential_state(email)
-    return JSONResponse(content={"email": email, "paid": state.get("paid")})
 
 
 @router.post("/action")
@@ -742,7 +718,6 @@ async def refresh_cred_models_endpoint(
             "success": True,
             "email": email,
             "models_checked_at": state.get("models_checked_at"),
-            "paid": state.get("paid"),
             "supported_models": models,
             "count": len(models),
             "message": f"成功刷新模型列表（共 {len(models)} 个模型）",
@@ -826,108 +801,143 @@ async def get_credential_quota(
         raise HTTPException(status_code=500, detail=f"获取额度失败: {str(e)}")
 
 
-@router.post("/test/{email}")
-async def test_credential(
-    email: str,
-    _token: str = Depends(verify_panel_token)
-):
-    """
-    测试凭证是否可用
+def _pick_test_model(models: list[str]) -> str | None:
+    # Discovery provides model IDs, not output modalities. Use known text families
+    # and exclude specialized variants; never synthesize a model ID as a fallback.
+    candidates = []
+    for model in models:
+        name = model.lower()
+        if not name.startswith(("gemini-", "claude-", "gpt-", "argon-")) or any(
+            marker in name for marker in (
+                "image", "video", "audio", "speech", "tts", "embedding", "live",
+                "computer-use", "robotics", "disabled",
+            )
+        ):
+            continue
+        candidates.append(("thinking" in name, "flash-lite" not in name, "flash" not in name, model))
+    return min(candidates)[-1] if candidates else None
 
-    Returns:
-        - 200: 凭证可用
-        - 429: 凭证被限流但有效
-        - 其他: 凭证失败（返回实际错误码）
-    """
+
+def _has_generated_text(response: httpx.Response) -> bool:
+    try:
+        data = response.json()
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    data = data.get("response", data)
+    candidates = data.get("candidates") if isinstance(data, dict) and not data.get("error") else None
+    if not isinstance(candidates, list):
+        return False
+    for candidate in candidates:
+        content = candidate.get("content") if isinstance(candidate, dict) else None
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if isinstance(parts, list) and any(
+            isinstance(part, dict) and part.get("thought") is not True
+            and isinstance(part.get("text"), str) and part["text"].strip()
+            for part in parts
+        ):
+            return True
+    return False
+
+
+@router.post("/test/{email}")
+async def test_credential(email: str, _token: str = Depends(verify_panel_token)):
+    """Perform one diagnostic on the requested credential without applying routing policy."""
+
+    def result(outcome: str, stage: str, message: str, **details: Any) -> dict:
+        # Keep a diagnostic's upstream status in its payload, especially upstream
+        # 401, which otherwise looks like a panel session failure to the client.
+        return {"success": outcome == "verified", "outcome": outcome, "stage": stage,
+                "message": message, "email": email, **details}
+
     try:
         database = await get_database()
-
-        credential_data = await database.get_credential(email)
+        credential_data = await database.get_credential(email, with_identity=True)
         if not credential_data:
             raise HTTPException(status_code=404, detail="凭证不存在")
 
-        credentials = Credentials.from_dict(credential_data)
-        token_refreshed = await credentials.refresh_if_needed()
-
-        if token_refreshed:
-            log.info(f"Token已自动刷新: {email}")
-            credential_data = credentials.to_dict()
-            await database.store_credential(email, credential_data)
-
-        access_token = credential_data.get("access_token") or credential_data.get("token")
-        if not access_token:
-            raise HTTPException(status_code=400, detail="凭证中没有访问令牌")
-
-        project_id = credential_data.get("project_id", "")
+        project_id = credential_data.get("project_id")
         if not project_id:
-            raise HTTPException(status_code=400, detail="凭证中没有项目ID")
+            return result("missing_project", "discovery", "凭证中没有项目 ID，未验证生成。")
 
-        test_model = "gemini-2.5-flash-lite"
+        if await should_refresh_token(credential_data):
+            credentials = Credentials.from_dict(credential_data)
+            try:
+                await credentials.refresh()
+            except TokenError as error:
+                return result("oauth_error", "oauth", "无法刷新访问令牌，未验证生成。",
+                              status_code=error.status_code, reason=error.reason)
+            refreshed = {**credential_data, **credentials.to_dict()}
+            if await should_refresh_token(refreshed):
+                return result("oauth_error", "oauth", "刷新后未取得有效的访问令牌，未验证生成。")
+            if not await database.update_credential_token(email, credential_data, refreshed):
+                return result("credential_changed", "oauth", "凭证在测试期间已变更，未验证生成。")
+            credential_data = await database.get_credential(email, with_identity=True)
+            if not credential_data or any((credential_data[field] or "") != (value or "") for field, value in (
+                ("access_token", credentials.access_token), ("refresh_token", credentials.refresh_token),
+                ("project_id", project_id),
+            )):
+                return result("credential_changed", "oauth", "凭证在测试期间已变更，未验证生成。")
+
+        access_token = credential_data.get("access_token")
+        if not access_token:
+            return result("missing_token", "oauth", "凭证中没有访问令牌，未验证生成。")
 
         api_base_url = await get_antigravity_api_url()
-        headers = build_antigravity_headers(access_token)
-
-        response = await post_async(
-            url=f"{api_base_url}/v1internal:generateContent",
-            json={
-                "model": test_model,
-                "project": project_id,
-                "request": {
-                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
-                }
-            },
-            headers=headers,
-            timeout=30.0
+        models = await refresh_credential_models(
+            email, credential_data, force=True, api_url=api_base_url, apply_policy=False,
         )
+        if models is None:
+            return result("discovery_error", "discovery", "无法获取此凭证的模型列表，未验证生成。")
+        test_model = _pick_test_model(models)
+        if test_model is None:
+            return result("no_text_model", "discovery", "此凭证未发现可用于测试的文本模型，未验证生成。")
 
-        status_code = response.status_code
+        current = await database.get_credential(email, with_identity=True)
+        if current is None or current[CREDENTIAL_IDENTITY_KEY] != credential_data[CREDENTIAL_IDENTITY_KEY]:
+            return result("credential_changed", "discovery", "凭证在测试期间已变更，未验证生成。")
 
-        if status_code == 200 or status_code == 429:
-            log.info(f"凭证测试成功: {email} (status={status_code})")
-            if status_code == 200:
-                await database.update_credential_state(email, {
-                    "error_codes": [],
-                    "error_messages": {}
-                })
-
-            return JSONResponse(
-                status_code=status_code,
-                content={
-                    "success": True,
-                    "status_code": status_code,
-                    "message": "测试成功",
-                    "email": email
-                }
+        try:
+            response = await post_async(
+                url=f"{api_base_url}/v1internal:generateContent",
+                json={
+                    "model": test_model,
+                    "project": project_id,
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}],
+                        "generationConfig": {"maxOutputTokens": 256},
+                    },
+                },
+                headers=build_antigravity_headers(access_token, model_name=test_model),
+                timeout=30.0,
             )
-        else:
-            log.warning(f"凭证测试失败: {email} (status={status_code})")
-            try:
-                error_text = response.text if hasattr(response, "text") else ""
-                error_codes = [status_code]
-                error_messages = {str(status_code): error_text if error_text else f"HTTP {status_code}"}
+        except httpx.RequestError:
+            return result("transport_error", "generation", "无法完成到上游的生成请求，未验证生成。",
+                          model=test_model)
 
-                await database.update_credential_state(email, {
-                    "error_codes": error_codes,
-                    "error_messages": error_messages
-                })
-            except Exception as e:
-                log.error(f"保存测试错误信息失败: {e}")
+        status = response.status_code
+        if status == 200:
+            if _has_generated_text(response):
+                return result("verified", "generation", "模型已返回文本，生成验证通过。",
+                              status_code=status, model=test_model)
+            return result("unverified_response", "generation", "上游未返回可验证的生成文本。",
+                          status_code=status, model=test_model)
 
-        error_text = response.text if hasattr(response, "text") else ""
-
-        return JSONResponse(
-            status_code=status_code,
-            content={
-                "success": False,
-                "status_code": status_code,
-                "message": f"测试失败: HTTP {status_code}",
-                "error": error_text,
-                "email": email
-            }
+        failure = parse_upstream_failure("generation", status, response.content, response.headers)
+        outcome, message = "upstream_error", "上游拒绝了生成请求，未验证生成。"
+        if status == 429:
+            outcome, message = {
+                "quota_exhausted": ("quota_exhausted", "此模型额度已用尽，未验证生成。"),
+                "rate_limit_exceeded": ("rate_limited", "上游限制了请求速率，未验证生成。"),
+            }.get((failure.reason or "").casefold(), ("unknown_429", "上游返回 429，原因不明，未验证生成。"))
+        return result(
+            outcome, "generation", message, status_code=status, model=test_model, reason=failure.reason,
+            quota_reset_at=failure.quota_reset_at, retry_after=failure.retry_after,
         )
 
     except HTTPException:
         raise
-    except Exception as e:
-        log.error(f"测试凭证失败 {email}: {e}")
-        raise HTTPException(status_code=500, detail=f"测试失败: {str(e)}")
+    except Exception as error:
+        log.error(f"测试凭证失败 {email} ({type(error).__name__})")
+        raise HTTPException(status_code=500, detail="无法完成凭证测试") from error

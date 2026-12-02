@@ -434,12 +434,14 @@ class AntiTruncationStreamProcessor:
         original_request_func,
         payload: Dict[str, Any],
         max_attempts: int = 3,
+        *, strict: bool = False,
     ):
         self.original_request_func = original_request_func
         # 深拷贝 request/contents/messages：本类在续传时会向其中追加内容，
         # 拷贝隔离后调用方的原始请求体（可能在重试等场景被复用）不受污染
         self.base_payload = _deep_copy_anti_truncation_payload(payload)
         self.max_attempts = max_attempts
+        self.strict = strict
         self.collected_content = io.StringIO()
         self.current_attempt = 0
         # 整个请求期间是否有文本实时透传给客户端
@@ -460,7 +462,7 @@ class AntiTruncationStreamProcessor:
         self.collected_content.close()
         self.collected_content = io.StringIO()
 
-    async def process_stream(self) -> AsyncGenerator[bytes, None]:
+    async def process_stream(self) -> AsyncGenerator[bytes | FastAPIResponse, None]:
         """处理流式响应，检测并处理截断"""
 
         while self.current_attempt < self.max_attempts:
@@ -476,11 +478,17 @@ class AntiTruncationStreamProcessor:
             last_finish_reason: Optional[str] = None
             # finishReason 是否已透传给客户端（避免收尾时重复补发）
             finish_reason_forwarded = False
+            iterator = None
+            real_tool_forwarded = False
+            forwarded_text = False
 
             try:
                 response = await self.original_request_func(current_payload)
 
                 if not isinstance(response, StreamingResponse):
+                    if self.strict and self.current_attempt == 1 and isinstance(response, FastAPIResponse):
+                        yield response
+                        return
                     # 非流式响应（上游错误 JSON 等），包装为 SSE 格式输出
                     # （聚合层只识别 data: 行，裸 JSON 会导致错误信息丢失）
                     raw = await self._handle_non_streaming_response(response)
@@ -491,13 +499,17 @@ class AntiTruncationStreamProcessor:
                     yield b"data: [DONE]\n\n"
                     return
 
-                async for line in response.body_iterator:
+                iterator = response.body_iterator
+                async for line in iterator:
                     if not line:
                         yield line
                         continue
 
                     # 处理上游生成器 yield 出 Response 对象的情况（错误响应）
                     if isinstance(line, FastAPIResponse):
+                        if self.strict and self.current_attempt == 1 and not (forwarded_text or real_tool_forwarded):
+                            yield line
+                            return
                         print(
                             f"Anti-truncation: Received Response object from stream "
                             f"(status={line.status_code}), treating as error",
@@ -534,6 +546,8 @@ class AntiTruncationStreamProcessor:
 
                         # 检查是否是 [DONE] 标记
                         if payload_str.strip() == "[DONE]":
+                            if self.strict:
+                                break
                             if found_synthetic:
                                 if (
                                     last_finish_reason in TRUNCATION_FINISH_REASONS
@@ -573,6 +587,11 @@ class AntiTruncationStreamProcessor:
                         except (json.JSONDecodeError, ValueError):
                             yield line
                             continue
+
+                        if self.strict and isinstance(data, dict) and "error" in data:
+                            yield line
+                            yield b"data: [DONE]\n\n"
+                            return
 
                         # 回传前把真实 thoughtSignature 替换为跳过校验占位符，
                         # 替换后重算 line，保证后续原样透传分支也携带脱敏数据
@@ -626,6 +645,7 @@ class AntiTruncationStreamProcessor:
                             json_str = json.dumps(
                                 modified_data, separators=(",", ":"), ensure_ascii=False
                             )
+                            forwarded_text |= bool(synthetic_content)
                             yield f"data: {json_str}\n\n".encode("utf-8")
 
                             # 替换后的 chunk 保留原 finishReason（若有），
@@ -635,6 +655,7 @@ class AntiTruncationStreamProcessor:
                                 finish_reason_forwarded = True
 
                         elif _chunk_has_real_function_call(data):
+                            real_tool_forwarded = True
                             # 真实工具调用，原样透传
                             chunk_finish = self._get_finish_reason(data)
                             if chunk_finish:
@@ -651,8 +672,11 @@ class AntiTruncationStreamProcessor:
                                 # 但需清空其中的 text 避免重复内容；纯 text 内容 chunk 丢弃（防拼接）
                                 if self._has_finish_reason(data):
                                     last_finish_reason = self._get_finish_reason(data)
-                                    finish_reason_forwarded = True
                                     stripped = self._strip_text_parts(data)
+                                    if self.strict and last_finish_reason in TRUNCATION_FINISH_REASONS:
+                                        stripped = self._strip_finish_reason(stripped)
+                                    else:
+                                        finish_reason_forwarded = True
                                     json_str = json.dumps(
                                         stripped, separators=(",", ":"), ensure_ascii=False
                                     )
@@ -663,6 +687,7 @@ class AntiTruncationStreamProcessor:
                                 # 实时透传给客户端（避免整流缓冲等待）
                                 text = self._extract_text_from_chunk(data)
                                 if text:
+                                    forwarded_text = True
                                     side_buffer.write(text)
                                     self.forwarded_any_text = True
                                     if self._has_finish_reason(data):
@@ -694,6 +719,18 @@ class AntiTruncationStreamProcessor:
                 # 流结束（break 或正常结束）
                 side_text = side_buffer.getvalue()
                 side_buffer.close()
+
+                if self.strict:
+                    if (last_finish_reason in TRUNCATION_FINISH_REASONS and forwarded_text
+                            and not real_tool_forwarded and self.current_attempt < self.max_attempts):
+                        self._append_content(side_text)
+                        continue
+                    if not finish_reason_forwarded and last_finish_reason:
+                        yield self._build_finish_reason_chunk(last_finish_reason)
+                    elif not finish_reason_forwarded and not last_finish_reason:
+                        yield b'data: {"error":{"message":"Upstream stream ended without a finish reason","code":502}}\n\n'
+                    yield b"data: [DONE]\n\n"
+                    return
 
                 if found_synthetic:
                     if last_finish_reason in TRUNCATION_FINISH_REASONS and self.current_attempt < self.max_attempts:
@@ -769,6 +806,10 @@ class AntiTruncationStreamProcessor:
                     return
 
             except Exception as e:
+                if self.strict:
+                    yield b'data: {"error":{"message":"Upstream stream interrupted","code":502}}\n\n'
+                    yield b"data: [DONE]\n\n"
+                    return
                 print(
                     f"Anti-truncation: outcome=error "
                     f"(attempt {self.current_attempt}): {str(e)}",
@@ -829,6 +870,10 @@ class AntiTruncationStreamProcessor:
                     return
                 # 还有重试额度：继续下一轮续传
                 continue
+            finally:
+                if (close := getattr(iterator, "aclose", None)) is not None:
+                    await close()
+                side_buffer.close()
 
         # 所有尝试都失败
         print("Anti-truncation: outcome=all_attempts_failed", flush=True)

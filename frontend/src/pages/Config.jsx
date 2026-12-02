@@ -84,17 +84,19 @@ const CONFIG_GROUPS = [
     ],
   },
   {
-    title: "自动封禁配置",
+    title: "上游错误处理",
+    id: "upstream-error-settings",
     fields: [
-      { key: "auto_ban_enabled", label: "启用自动封禁", type: "bool", note: "遇到指定错误码时自动禁用凭证" },
-      { key: "auto_ban_error_codes", label: "自动封禁错误码", type: "error_codes", placeholder: "403, 400 或 [403, 400]", emptyHint: "格式有效：空列表，不按状态码自动禁用凭证", note: "支持 403, 400 或 [403, 400]，方括号可省略；使用英文逗号，范围 100–599。留空不按状态码自动禁用。" },
+      { key: "upstream_error_rules", label: "上游错误规则", type: "upstream_rules" },
+      { key: "auto_ban_enabled", label: "启用自动封禁", type: "bool", note: "总开关：关闭时不会自动禁用凭证。" },
+      { key: "auto_ban_error_codes", label: "旧版自动封禁错误码", type: "error_codes", placeholder: "403, 401 或 [403, 401]", emptyHint: "格式有效：空列表，不按状态码自动禁用凭证", note: "仅在未启用自定义规则时覆盖内置生成阶段的封禁规则。使用英文逗号或数组，旧格式范围 100–599。" },
     ],
   },
   {
     title: "重试配置",
     fields: [
-      { key: "retry_429_enabled", label: "启用错误重试", type: "bool", note: "遇到下方指定错误码时自动重试，与自动封禁开关独立" },
-      { key: "retry_error_codes", label: "自动重试错误码", type: "error_codes", placeholder: "400, 403, 429, 500, 503", emptyHint: "格式有效：空列表，不按状态码自动重试", note: "支持 429, 503 或 [429, 503]，方括号可省略；使用英文逗号，范围 100–599。默认 400, 403, 429, 500, 503；留空不按状态码重试。" },
+      { key: "retry_429_enabled", label: "启用错误重试", type: "bool", note: "重试总开关，与自动封禁开关独立。" },
+      { key: "retry_error_codes", label: "旧版自动重试错误码", type: "error_codes", placeholder: "429, 503 或 [429, 503]", emptyHint: "格式有效：空列表，不按状态码自动重试", note: "仅在未启用自定义规则时覆盖内置生成阶段的重试规则。使用英文逗号或数组，旧格式范围 100–599。" },
       { key: "retry_429_max_retries", label: "最大重试次数", type: "number", note: "遇到错误时的最大重试次数" },
       { key: "retry_429_interval", label: "重试间隔（秒）", type: "number", note: "两次重试间的等待秒数，允许 0（立即重试），范围 0-3600" },
     ],
@@ -103,16 +105,10 @@ const CONFIG_GROUPS = [
     title: "凭证选择模式",
     fields: [
       {
-        key: "free_account_priority_enabled",
-        label: "免费账户优先",
-        type: "bool",
-        note: "默认开启。Non-paid 账户支持的模型优先使用这些账户；没有可用免费账户时回退其他账户。按模型能力识别，与 Tier 无关；会话缓存和粘性在同一优先级内保持。",
-      },
-      {
         key: "credential_select_mode",
         label: "选择模式",
         type: "select",
-        note: "决定每次 API 请求如何挑选凭证",
+        note: "先筛选支持目标模型且未禁用、未冷却的凭证，再按所选模式分配",
         options: [
           { value: "random", label: "完全随机" },
           { value: "cache", label: "缓存匹配（推荐）" },
@@ -189,10 +185,103 @@ const CONFIG_GROUPS = [
 
 const ERROR_CODE_FIELDS = CONFIG_GROUPS.flatMap((group) => group.fields)
   .filter((field) => field.type === "error_codes");
+const LEGACY_POLICY_KEYS = ["auto_ban_error_codes", "retry_error_codes"];
+const UPSTREAM_STAGES = { generation: "生成", discovery: "模型发现", oauth: "OAuth" };
+const UPSTREAM_ACTIONS = {
+  return: "返回错误", retry: "重试", switch: "切换凭证",
+  disable: "禁用凭证", disable_and_switch: "禁用并切换",
+};
+
+function validateUpstreamDraft(rules) {
+  const seen = new Set();
+  return rules.map(({ stage, status, reason }) => {
+    const code = Number(status);
+    if (!Number.isInteger(code) || code < 400 || code > 599) return "状态码必须是 400–599 的整数";
+    const selector = JSON.stringify([stage, code, (reason ?? "").trim().toLowerCase()]);
+    if (seen.has(selector)) return "阶段、状态码及原因与前面的规则重复";
+    seen.add(selector);
+    return null;
+  });
+}
+
+function UpstreamRulesField({ rules, preset, onChange, locked, hasLegacy, pendingDefault, errors }) {
+  const usingPreset = rules == null;
+  const displayedRules = rules ?? preset;
+  const canEdit = !usingPreset && !locked;
+  const updateRule = (index, patch) => onChange(rules.map((rule, i) => i === index ? { ...rule, ...patch } : rule));
+  const controlClass = "w-full min-w-0 rounded-lg border border-dark-600 bg-dark-800 px-2 py-2 text-sm text-white";
+
+  return (
+    <div id="upstream_error_rules" role="group" aria-label="上游错误规则" className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <p role="status" className="mr-auto text-sm text-gray-300">
+          {usingPreset ? (pendingDefault ? "保存后恢复内置规则" : "内置规则") : "自定义规则"}
+          {usingPreset && hasLegacy && "（旧版错误码覆盖生成阶段的对应规则）"}
+          {locked && " · 已由环境变量锁定"}
+        </p>
+        {!locked && (usingPreset ? (
+          <button type="button" onClick={() => onChange(preset.map((rule) => ({ ...rule })))} className="btn btn-secondary text-xs px-3 py-1.5">
+            自定义规则
+          </button>
+        ) : (
+          <button type="button" onClick={() => onChange(null)} className="btn btn-secondary text-xs px-3 py-1.5 flex items-center gap-1.5">
+            <RefreshCw size={14} /> 恢复默认规则
+          </button>
+        ))}
+      </div>
+      {displayedRules.length === 0 && <p className="text-xs text-gray-400">暂无规则；未匹配的错误直接返回。</p>}
+      {canEdit ? displayedRules.map((rule, i) => (
+        <div key={i} className="border-b border-dark-700 pb-2">
+          <div role="group" aria-label={`规则 ${i + 1}`} className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,5rem)_minmax(0,1.4fr)_minmax(0,1fr)_auto] sm:items-end">
+            <label className="text-xs text-gray-400">阶段
+              <select value={rule.stage} onChange={(e) => updateRule(i, { stage: e.target.value })} className={controlClass}>
+                {Object.entries(UPSTREAM_STAGES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            <label className="text-xs text-gray-400">状态码
+              <input type="number" min={400} max={599} step={1} value={rule.status} onChange={(e) => updateRule(i, { status: e.target.value })} aria-invalid={!!errors[i]} aria-describedby={errors[i] ? `upstream-rule-error-${i}` : undefined} className={controlClass} />
+            </label>
+            <label className="text-xs text-gray-400">原因（可选）
+              <input type="text" value={rule.reason ?? ""} onChange={(e) => updateRule(i, { reason: e.target.value })} spellCheck={false} autoComplete="off" className={controlClass} />
+            </label>
+            <label className="text-xs text-gray-400">动作
+              <select value={rule.action} onChange={(e) => updateRule(i, { action: e.target.value })} className={controlClass}>
+                {Object.entries(UPSTREAM_ACTIONS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            <button type="button" onClick={() => onChange(rules.filter((_, index) => index !== i))} className="justify-self-end col-span-2 sm:col-span-1 p-2 text-gray-400 hover:text-red-400" aria-label={`删除第 ${i + 1} 条上游错误规则`} title="删除规则">
+              <Trash2 size={16} />
+            </button>
+          </div>
+          {errors[i] && <p id={`upstream-rule-error-${i}`} className="mt-1 text-xs text-red-300">{errors[i]}</p>}
+        </div>
+      )) : displayedRules.length > 0 && (
+        <table className="w-full table-fixed text-left text-xs text-gray-300">
+          <thead className="text-gray-400"><tr><th className="w-[22%]">阶段</th><th className="w-[17%]">状态码</th><th className="w-[35%]">原因</th><th>动作</th></tr></thead>
+          <tbody>{displayedRules.map((rule, i) => (
+            <tr key={i} className="border-t border-dark-700">
+              <td className="py-1.5">{UPSTREAM_STAGES[rule.stage]}</td><td>{rule.status}</td>
+              <td className="break-all pr-1 font-mono">{rule.reason || "任意"}</td><td>{UPSTREAM_ACTIONS[rule.action]}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      {canEdit && (
+        <button type="button" onClick={() => onChange([...rules, { stage: "generation", status: "", action: "return" }])} className="btn btn-secondary text-xs px-3 py-1.5 flex items-center gap-1.5">
+          <Plus size={14} /> 新增上游错误规则
+        </button>
+      )}
+      <p className="text-xs text-gray-400">匹配具体原因的规则优先；自定义规则生效时不使用旧版错误码。恢复默认规则不会改动旧版错误码。</p>
+    </div>
+  );
+}
 
 export default function Config() {
   const [config, setConfig] = useState({});
   const [envLocked, setEnvLocked] = useState([]);
+  const [upstreamRuleDefaults, setUpstreamRuleDefaults] = useState([]);
+  const [upstreamRulesChange, setUpstreamRulesChange] = useState(undefined);
+  const [editedLegacyKeys, setEditedLegacyKeys] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState(null);
@@ -203,6 +292,8 @@ export default function Config() {
     config.prompt_rewrite_rules === undefined ? [] : config.prompt_rewrite_rules
   );
   const invalidPromptRules = !envLocked.includes("prompt_rewrite_rules") && !promptRuleValidation.valid;
+  const upstreamRuleErrors = Array.isArray(upstreamRulesChange) ? validateUpstreamDraft(upstreamRulesChange) : [];
+  const invalidUpstreamRules = upstreamRuleErrors.some(Boolean);
 
   useEffect(() => {
     loadConfig();
@@ -214,6 +305,9 @@ export default function Config() {
       const res = await api.get("/config/get");
       setConfig(res.data.config || {});
       setEnvLocked(res.data.env_locked || []);
+      setUpstreamRuleDefaults(res.data.upstream_error_rule_defaults || []);
+      setUpstreamRulesChange(undefined);
+      setEditedLegacyKeys(new Set());
       if (!silent) setMessage(null);
     } catch (err) {
       setMessage({ type: "error", text: err.response?.data?.detail || "加载配置失败" });
@@ -231,7 +325,17 @@ export default function Config() {
       setMessage({ type: "error", text: promptRuleValidation.error });
       return;
     }
+    if (invalidUpstreamRules) return;
     const payload = { ...config };
+    delete payload.upstream_error_rules;
+    if (!envLocked.includes("upstream_error_rules") && upstreamRulesChange !== undefined) {
+      payload.upstream_error_rules = upstreamRulesChange?.map(({ stage, status, reason, action }) => ({
+        stage, status: Number(status), action, ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      })) ?? null;
+    }
+    for (const key of LEGACY_POLICY_KEYS) {
+      if (!editedLegacyKeys.has(key) || envLocked.includes(key)) delete payload[key];
+    }
     // 旧别名只供兼容读取，面板始终保存新字段。
     delete payload.sensitive_words_enabled;
     delete payload.sensitive_words;
@@ -257,7 +361,10 @@ export default function Config() {
   };
 
   const setField = (key, value) => {
-    setConfig((prev) => ({ ...prev, [key]: value }));
+    const isLegacy = LEGACY_POLICY_KEYS.includes(key);
+    if (isLegacy && typeof value === "string") setEditedLegacyKeys((prev) => new Set(prev).add(key));
+    // ErrorCodesField normalizes on blur even if the text was never edited.
+    setConfig((prev) => isLegacy && Array.isArray(value) && !(key in prev) ? prev : { ...prev, [key]: value });
   };
 
   // 一键镜像/官方端点（墙内访问 Google 官方端点的反代方案）
@@ -296,6 +403,20 @@ export default function Config() {
   const renderField = (field) => {
     const isLocked = envLocked.includes(field.key);
     const value = config[field.key] ?? "";
+
+    if (field.type === "upstream_rules") {
+      return (
+        <UpstreamRulesField
+          rules={upstreamRulesChange === undefined ? config.upstream_error_rules : upstreamRulesChange}
+          preset={upstreamRuleDefaults}
+          onChange={setUpstreamRulesChange}
+          locked={isLocked}
+          hasLegacy={LEGACY_POLICY_KEYS.some((key) => key in config)}
+          pendingDefault={upstreamRulesChange === null}
+          errors={upstreamRuleErrors}
+        />
+      );
+    }
 
     if (isLocked) {
       return (
@@ -359,7 +480,7 @@ export default function Config() {
           value={value}
           onChange={(v) => setField(field.key, v)}
           placeholder={field.placeholder}
-          emptyHint={field.emptyHint}
+          emptyHint={LEGACY_POLICY_KEYS.includes(field.key) && !(field.key in config) ? "未配置：使用内置规则" : field.emptyHint}
         />
       );
     }
@@ -496,7 +617,7 @@ export default function Config() {
         </button>
         <button
           onClick={saveConfig}
-          disabled={saving || loading || invalidCodeFields.length > 0 || invalidPromptRules}
+          disabled={saving || loading || invalidCodeFields.length > 0 || invalidPromptRules || invalidUpstreamRules}
           className="btn btn-primary text-sm flex items-center gap-1.5 disabled:opacity-50"
         >
           {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
@@ -512,6 +633,9 @@ export default function Config() {
           <p className="mt-2 text-xs text-red-300" role="status">
             自定义名称映射格式无效，修正后才能保存。
           </p>
+        )}
+        {!loading && invalidUpstreamRules && (
+          <p className="mt-2 text-xs text-red-300" role="status">上游错误规则格式无效，修正后才能保存。</p>
         )}
       </div>
 

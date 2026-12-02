@@ -33,7 +33,6 @@ export default function Credentials() {
   const [errorCodeFilter, setErrorCodeFilter] = useState("all");
   const [cooldownFilter, setCooldownFilter] = useState("all");
   const [tierFilter, setTierFilter] = useState("all");
-  const [paidFilter, setPaidFilter] = useState("all");
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(new Set());
   const [message, setMessage] = useState(null);
@@ -43,7 +42,6 @@ export default function Credentials() {
   // 额度预览相关状态
   const [quotaModal, setQuotaModal] = useState(null); // { email } 额度弹窗
   const [quotaCache, setQuotaCache] = useState({}); // 缓存额度数据 { email: { claude, gemini } | { error } }
-  const [modelStatuses, setModelStatuses] = useState({});
   const [modelsModal, setModelsModal] = useState(null);
   const [batchVerification, setBatchVerification] = useState(null);
   const [batchDetailsOpen, setBatchDetailsOpen] = useState(false);
@@ -89,7 +87,6 @@ export default function Credentials() {
           error_code_filter: errorCodeFilter,
           cooldown_filter: cooldownFilter,
           tier_filter: tierFilter,
-          paid_filter: paidFilter,
         },
       });
       setItems(res.data.items);
@@ -101,41 +98,11 @@ export default function Credentials() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, statusFilter, errorCodeFilter, cooldownFilter, tierFilter, paidFilter]);
+  }, [page, pageSize, statusFilter, errorCodeFilter, cooldownFilter, tierFilter]);
 
   useEffect(() => {
     fetchCreds();
   }, [fetchCreds]);
-
-  // 直接显示已保存的 Paid 状态，仅对尚未查询的凭证加载模型能力。
-  useEffect(() => {
-    const controller = new AbortController();
-    setModelStatuses(Object.fromEntries(items.map((cred) => [
-      cred.email, { paid: cred.paid, loading: !cred.paid_checked_at },
-    ])));
-    const pending = items.filter((cred) => !cred.paid_checked_at);
-    let next = 0;
-    const lookup = async () => {
-      while (next < pending.length && !controller.signal.aborted) {
-        const { email } = pending[next++];
-        setModelStatuses((prev) => ({ ...prev, [email]: { loading: true } }));
-        let paid = null;
-        try {
-          const res = await api.get(`/creds/model-status/${encodeURIComponent(email)}`, {
-            signal: controller.signal,
-          });
-          paid = res.data.paid;
-        } catch {
-          // 识别失败保留未知，不能将它当作 Non-paid。
-        }
-        if (!controller.signal.aborted) {
-          setModelStatuses((prev) => ({ ...prev, [email]: { paid, loading: false } }));
-        }
-      }
-    };
-    for (let index = 0; index < Math.min(4, pending.length); index++) lookup();
-    return () => controller.abort();
-  }, [items]);
 
   const showMessage = useCallback((type, text, title) => {
     setMessage({ type, text, title: title || (type === "success" ? "操作成功" : type === "error" ? "操作失败" : "提示") });
@@ -148,20 +115,6 @@ export default function Credentials() {
       else next.delete(email);
       return next;
     });
-  };
-
-  const refreshPaid = async (email) => {
-    setBusy(email, true);
-    setModelStatuses((prev) => ({ ...prev, [email]: { ...prev[email], loading: true } }));
-    try {
-      await api.get(`/creds/model-status/${encodeURIComponent(email)}`, { params: { refresh: true } });
-      await fetchCreds();
-    } catch (err) {
-      showMessage("error", err.response?.data?.detail || "刷新 Paid 失败");
-    } finally {
-      setModelStatuses((prev) => ({ ...prev, [email]: { ...prev[email], loading: false } }));
-      setBusy(email, false);
-    }
   };
 
   const doAction = async (email, action) => {
@@ -229,7 +182,7 @@ export default function Credentials() {
     try {
       const { data } = await api.post(`/creds/refresh-models/${encodeURIComponent(email)}`);
       setModelsModal((prev) => prev?.email === email ? {
-        email, models: data.supported_models, checkedAt: data.models_checked_at, paid: data.paid,
+        email, models: data.supported_models, checkedAt: data.models_checked_at,
       } : prev);
       await fetchCreds();
     } catch (err) {
@@ -300,25 +253,27 @@ export default function Credentials() {
   const testCredential = async (email) => {
     setBusy(email, true);
     try {
-      const res = await api.post(`/creds/test/${encodeURIComponent(email)}`);
-      // 200 = 可用；429 = 限流但有效
+      const { data } = await api.post(`/creds/test/${encodeURIComponent(email)}`);
+      const verified = data.success === true && data.outcome === "verified";
+      const title = {
+        verified: "生成验证通过",
+        quota_exhausted: "模型额度已用尽",
+        rate_limited: "请求速率受限",
+        unknown_429: "上游 429：原因不明",
+      }[data.outcome];
+      const details = [data.message || "未验证生成。", data.model && `模型：${data.model}`,
+        data.status_code && `上游 HTTP ${data.status_code}${data.reason ? ` · ${data.reason}` : ""}`,
+        Number.isFinite(data.quota_reset_at) && `额度重置：${new Date(data.quota_reset_at * 1000).toLocaleString()}`,
+        Number.isFinite(data.retry_after) && `上游建议等待 ${Math.ceil(data.retry_after)} 秒`,
+      ].filter(Boolean).join("\n");
       showMessage(
-        "success",
-        res.data.message || (res.status === 429 ? "凭证被限流（429）但有效" : "凭证测试通过"),
-        `测试成功: ${email}`
+        verified ? "success" : title ? "info" : "error",
+        details,
+        `${title || "未验证生成"}: ${email}`
       );
       fetchCreds();
     } catch (err) {
-      const data = err.response?.data || {};
-      const status = err.response?.status;
-      // 透明透传上游错误：优先后端返回的 error 原文
-      const upstreamError = data.error || data.detail || data.message || "测试失败";
-      showMessage(
-        status === 429 ? "info" : "error",
-        `HTTP ${status}\n${upstreamError}`,
-        `测试失败: ${email}`
-      );
-      fetchCreds();
+      showMessage("error", err.response?.data?.detail || "无法完成凭证测试。", `测试失败: ${email}`);
     } finally {
       setBusy(email, false);
     }
@@ -597,21 +552,6 @@ export default function Credentials() {
           ]}
         />
         <Select
-          value={paidFilter}
-          disabled={batchRunning}
-          onChange={(v) => {
-            setPaidFilter(v);
-            setPage(1);
-          }}
-          className="w-full sm:w-32"
-          options={[
-            { value: "all", label: "Paid: 全部" },
-            { value: "paid", label: "Paid" },
-            { value: "non_paid", label: "Non-paid" },
-            { value: "unknown", label: "Paid 未识别" },
-          ]}
-        />
-        <Select
           value={pageSize}
           disabled={batchRunning}
           onChange={(v) => {
@@ -805,8 +745,6 @@ export default function Credentials() {
           {items.map((cred) => {
             const cooldownText = getCooldownText(cred.model_cooldowns);
             const busy = busyFiles.has(cred.email);
-            const paid = modelStatuses[cred.email]?.paid ?? cred.paid;
-            const paidLoading = modelStatuses[cred.email]?.loading ?? !cred.paid_checked_at;
             return (
               <div
                 key={cred.email}
@@ -834,21 +772,6 @@ export default function Credentials() {
                       >
                         {cred.tier || "pro"}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => refreshPaid(cred.email)}
-                        disabled={busy || paidLoading || batchRunning}
-                        title={paidLoading ? "正在查询可用模型" : "点击重新识别 Paid"}
-                        className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full border ${
-                          paid === true ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                            : paid === false ? "bg-blue-500/10 text-blue-400 border-blue-500/30"
-                            : "bg-dark-700 text-gray-400 border-dark-600"
-                        }`}
-                      >
-                        {paidLoading && <Loader2 size={12} className="animate-spin" />}
-                        {paidLoading ? "Paid 识别中" : paid === true ? "Paid"
-                          : paid === false ? "Non-paid" : "Paid 未识别"}
-                      </button>
                       {cred.disabled ? (
                         <span className="text-red-400 text-xs flex items-center gap-1">
                           <Ban size={12} /> 禁用
@@ -901,7 +824,6 @@ export default function Credentials() {
                           email: cred.email,
                           models: cred.supported_models,
                           checkedAt: cred.models_checked_at,
-                          paid: cred.paid,
                         })
                       }
                       disabled={batchRunning || busy}
@@ -1020,8 +942,7 @@ export default function Credentials() {
         >
           <div className="space-y-3">
             <div className="text-xs text-gray-400 space-y-1" aria-live="polite">
-              <p>模型数：{modelsModal.checkedAt != null ? modelsModal.models?.length ?? 0 : "未检测"}
-                {modelsModal.paid != null && <span className="ml-3">{modelsModal.paid ? "Paid" : "Non-paid"}</span>}</p>
+              <p>模型数：{modelsModal.checkedAt != null ? modelsModal.models?.length ?? 0 : "未检测"}</p>
               <p>更新时间：{modelsModal.checkedAt != null ? formatTime(modelsModal.checkedAt) : "尚未检测"}</p>
             </div>
             {modelsModal.error && <p role="alert" className="text-xs text-red-300 break-all">{modelsModal.error}</p>}

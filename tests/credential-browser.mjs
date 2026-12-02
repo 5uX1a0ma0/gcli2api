@@ -13,12 +13,11 @@ const accounts = Array.from({ length: 12 }, (_, index) => ({
   email: index === 8 ? "very-long-account-identifier-with-1234567890-and-many-segments@example.test"
     : `account-${index}@example.test`,
   disabled: index === 3, error_codes: index === 3 ? [403] : [], model_cooldowns: {},
-  tier: "pro", project_id: "original-project", paid: index % 2 === 0,
-  paid_checked_at: Date.now() / 1000,
+  tier: "pro", project_id: "original-project",
   supported_models: ["claude-sonnet-4-6", "gemini-3.8-flash"], models_checked_at: Date.now() / 1000,
 }));
 const settings = {
-  free_account_priority_enabled: true, credential_select_mode: "cache",
+  auto_ban_enabled: true, credential_select_mode: "cache",
   auto_ban_error_codes: [403], retry_error_codes: [400, 403, 429, 500, 503],
   request_log_error_codes: [400], request_log_enabled: true,
   prompt_rewrite_enabled: false, prompt_rewrite_use_default_keywords: true,
@@ -27,11 +26,18 @@ const settings = {
   sensitive_words_enabled: false, sensitive_words: ["Legacy Client"],
   model_rewrite_enabled: true, model_rewrite_rules: [["^gpt-4$", "gemini-2.5-flash"]],
 };
+const upstreamPreset = [
+  { stage: "generation", status: 401, action: "disable_and_switch" },
+  { stage: "generation", status: 429, reason: "QUOTA_EXHAUSTED", action: "switch" },
+  { stage: "oauth", status: 400, reason: "invalid_grant", action: "disable_and_switch" },
+];
+const diagnostics = [];
+let diagnosticOutcome = "verified";
 let envLocked = [], dedupScenario = "partial";
 const dedupRequests = [];
 let scenario = "partial", active = 0, peak = 0, summaries = 0, empty = false;
 const checks = [], saves = [], unexpected = [], exceptions = [], captures = [];
-const modelChecks = [], paidRefreshes = [];
+const modelChecks = [];
 let modelScenario = "success", modelActive = 0, modelPeak = 0;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const server = http.createServer(async (req, res) => {
@@ -41,17 +47,20 @@ const server = http.createServer(async (req, res) => {
   };
   try {
     if (url.pathname === "/version/info") return send({ version: "test" });
-    if (url.pathname === "/config/get") return send({ config: settings, env_locked: envLocked });
+    if (url.pathname === "/config/get") return send({ config: settings, env_locked: envLocked,
+      upstream_error_rule_defaults: upstreamPreset });
     if (url.pathname === "/config/save") {
       let body = ""; for await (const chunk of req) body += chunk;
       const config = JSON.parse(body).config; saves.push(config);
       const saved = Object.fromEntries(Object.entries(config).filter(([key]) => !envLocked.includes(key)));
       Object.assign(settings, saved);
+      if (saved.upstream_error_rules === null) delete settings.upstream_error_rules;
       settings.sensitive_words_enabled = settings.prompt_rewrite_enabled;
       settings.sensitive_words = settings.prompt_rewrite_rules.map(([name]) => name);
       return send({ message: "配置保存成功", saved_config: saved });
     }
     if (url.pathname === "/creds/status") {
+      assert.equal(url.searchParams.has("paid_filter"), false);
       summaries++;
       return send({ items: empty ? [] : accounts, total: empty ? 0 : accounts.length,
         stats: { total: accounts.length, normal: accounts.filter((account) => !account.disabled).length,
@@ -109,18 +118,26 @@ const server = http.createServer(async (req, res) => {
       Object.assign(account, {
         supported_models: current === "empty" ? [] : ["claude-opus-5-5-high", "gemini-4-argon-high",
           "gemini-very-long-upstream-model-identifier-with-many-characters-for-mobile-overflow-verification"],
-        models_checked_at: Date.now() / 1000, paid: true, paid_checked_at: Date.now() / 1000,
+        models_checked_at: Date.now() / 1000,
       });
       return send({ success: true, email, supported_models: account.supported_models,
-        models_checked_at: account.models_checked_at, paid: account.paid, count: account.supported_models.length });
+        models_checked_at: account.models_checked_at, count: account.supported_models.length });
     }
-    if (url.pathname.startsWith("/creds/model-status/") && url.searchParams.get("refresh") === "true") {
-      const email = decodeURIComponent(url.pathname.slice("/creds/model-status/".length));
-      const account = accounts.find((item) => item.email === email); assert(account);
-      paidRefreshes.push(email); account.paid = !account.paid; account.paid_checked_at = Date.now() / 1000;
-      return send({ email, paid: account.paid });
+    if (url.pathname.startsWith("/creds/test/")) {
+      const email = decodeURIComponent(url.pathname.slice("/creds/test/".length));
+      diagnostics.push(email);
+      const hint = {
+        verified: { success: true, status_code: 200, message: "模型已返回文本，生成验证通过。" },
+        quota_exhausted: { success: false, status_code: 429, message: "此模型额度已用尽，未验证生成。",
+          reason: "QUOTA_EXHAUSTED", quota_reset_at: Date.now() / 1000 + 60 },
+        rate_limited: { success: false, status_code: 429, message: "上游限制了请求速率，未验证生成。",
+          reason: "RATE_LIMIT_EXCEEDED", retry_after: 5 },
+        unknown_429: { success: false, status_code: 429, message: "上游返回 429，原因不明，未验证生成。" },
+        upstream_error: { success: false, status_code: 401, message: "上游拒绝了生成请求，未验证生成。" },
+      }[diagnosticOutcome];
+      return send({ ...hint, outcome: diagnosticOutcome, model: "gemini-3.8-flash", email });
     }
-    if (url.pathname.startsWith("/creds/test/") || url.pathname.startsWith("/creds/model-status/")) {
+    if (url.pathname.startsWith("/creds/model-status/")) {
       unexpected.push(url.pathname); return send({ detail: "Unexpected model request" }, 500);
     }
     const name = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
@@ -193,6 +210,7 @@ try {
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "localStorage.setItem('panelToken','browser-test')" });
   await viewport(1440, 1000); await cdp("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
   await waitFor(() => hasText("凭证管理"), "navigation"); await click("凭证管理"); await listReady();
+  assert.equal(await hasText("Paid"), false); assert.equal(modelChecks.length, 0);
   assert.equal(await evaluate(`${button("批量检验")}.disabled`), true);
   await capture("desktop-before", true);
   const openModels = async (index) => {
@@ -209,7 +227,7 @@ try {
   assert(await hasText("模型数：0")); await capture("desktop-models-error", false, "[role=dialog]");
   modelScenario = "success"; await click("刷新模型列表");
   await waitFor(async () => await hasText("模型数：3") && await hasText("claude-opus-5-5-high"), "models refreshed and visible");
-  assert(await hasText("claude-opus-5-5-high")); assert.equal(accounts[0].paid, true);
+  assert(await hasText("claude-opus-5-5-high")); assert.equal(accounts[0].supported_models.length, 3);
   await capture("desktop-models-after", false, "[role=dialog]");
   await click("关闭"); await listReady();
   await viewport(390, 844, true); await openModels(8);
@@ -222,9 +240,7 @@ try {
   await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await waitFor(() => evaluate("!document.querySelector('[role=dialog]')"), "keyboard close models");
   await viewport(1440, 1000); await listReady();
-  await evaluate(`document.querySelector('button[title="点击重新识别 Paid"]').click()`);
-  await waitFor(() => paidRefreshes.length === 1 && accounts[0].paid === false, "Paid refreshed");
-  await listReady();
+  assert.equal(await hasText("Paid"), false);
   await select(8); const before = summaries;
   await click("批量检验"); await waitFor(() => checks.length === 4, "first workers");
   assert.equal(await evaluate(`${button("刷新状态")}.disabled`), true);
@@ -243,12 +259,16 @@ try {
   const beforeUnmount = checks.length; await select(12); await click("批量检验");
   await waitFor(() => checks.length === beforeUnmount + 4, "unmount workers"); await click("批量导入");
   await delay(900); assert.equal(checks.length, beforeUnmount + 4);
-  await click("配置管理"); const toggle = "document.querySelector('[role=switch][aria-label=\"免费账户优先\"]')";
-  await waitFor(() => evaluate(`!!${toggle}`), "priority toggle"); assert.equal(await evaluate(`${toggle}.getAttribute('aria-checked')`), "true");
+  await click("配置管理"); const toggle = "document.querySelector('[role=switch][aria-label=\"启用自动封禁\"]')";
+  await waitFor(() => evaluate(`!!${toggle}`), "config toggle"); assert.equal(await evaluate(`${toggle}.getAttribute('aria-checked')`), "true");
+  assert.equal(await hasText("免费账户优先"), false);
+  await click("缓存匹配（推荐）"); await click("完全随机");
   await evaluate(`${toggle}.click()`); await waitFor(() => evaluate(`${toggle}.getAttribute('aria-checked')==='false'`), "toggle changed");
-  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "saved"); assert.equal(saves[0].free_account_priority_enabled, false);
+  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "saved"); assert.equal(saves[0].auto_ban_enabled, false);
+  assert.equal(saves[0].credential_select_mode, "random"); assert.equal("free_account_priority_enabled" in saves[0], false);
   await click("关闭"); await click("凭证管理"); await listReady(); await click("配置管理");
   await waitFor(() => evaluate(`${toggle}?.getAttribute('aria-checked')==='false'`), "saved reentry");
+  assert(await hasText("完全随机")); assert.equal(await hasText("免费账户优先"), false);
   await evaluate(`${toggle}.focus()`); await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
   await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
   await waitFor(() => evaluate(`${toggle}.getAttribute('aria-checked')==='true'`), "keyboard toggle");
@@ -277,6 +297,25 @@ try {
   assert.equal(modelPeak, 4); await capture("desktop-model-batch-results");
   await viewport(390, 844, true); await capture("mobile-model-batch-results");
   assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true);
+
+  await viewport(1440, 1000); await listReady();
+  for (const [outcome, title, detail] of [
+    ["verified", "生成验证通过", "模型已返回文本"],
+    ["quota_exhausted", "模型额度已用尽", "额度重置："],
+    ["rate_limited", "请求速率受限", "上游建议等待 5 秒"],
+    ["unknown_429", "上游 429：原因不明", "未验证生成"],
+    ["upstream_error", "未验证生成", "上游 HTTP 401"],
+  ]) {
+    diagnosticOutcome = outcome;
+    await evaluate("document.querySelector('button[title=测试凭证]').click()");
+    await waitFor(() => hasText(`${title}: ${accounts[0].email}`), `diagnostic: ${outcome}`);
+    assert(await hasText(detail) && await hasText("模型：gemini-3.8-flash"));
+    assert.equal(diagnostics.at(-1), accounts[0].email);
+    if (outcome !== "verified") assert.equal(await hasText(`生成验证通过: ${accounts[0].email}`), false);
+    if (outcome === "quota_exhausted") await capture("credential-diagnostic-quota");
+    await click("关闭");
+    await listReady();
+  }
 
   // All error-code fields preserve invalid drafts, block save, and normalize valid input.
   await viewport(1440, 1000); await click("配置管理");
@@ -311,6 +350,7 @@ try {
   assert.deepEqual(saves.at(-1).auto_ban_error_codes, [400, 403]);
   assert.deepEqual(saves.at(-1).retry_error_codes, [429, 502]);
   assert.deepEqual(saves.at(-1).request_log_error_codes, [400, 429]);
+  assert.equal(Object.hasOwn(saves.at(-1), "upstream_error_rules"), false);
   await click("关闭");
   assert.equal(await evaluate("document.getElementById('retry_error_codes').value"), "429, 502");
   await capture("mobile-codes-valid", false, "#retry_error_codes");
@@ -328,6 +368,31 @@ try {
   assert(await hasText("该配置已被环境变量锁定"));
   envLocked = []; await click("刷新配置");
   await waitFor(() => evaluate("!!document.getElementById('retry_error_codes')"), "unlocked codes");
+
+  assert(await hasText("内置规则") && await hasText("QUOTA_EXHAUSTED"));
+  await click("自定义规则"); await click("新增上游错误规则");
+  assert.equal(await evaluate(`${button("保存配置")}.disabled`), true);
+  await evaluate("document.querySelector('#upstream_error_rules [aria-label=\"规则 4\"] input[type=number]').id='browser-rule-status'");
+  await inputValue("browser-rule-status", "418");
+  assert.equal(await evaluate(`${button("保存配置")}.disabled`), false);
+  assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true);
+  await capture("mobile-custom-upstream-rules", false, "#upstream_error_rules");
+  await click("保存配置"); await waitFor(() => hasText("配置保存成功"), "custom rules saved");
+  assert.deepEqual(saves.at(-1).upstream_error_rules, [...upstreamPreset,
+    { stage: "generation", status: 418, action: "return" }]);
+  assert.equal(Object.hasOwn(saves.at(-1), "retry_error_codes"), false);
+  await click("关闭");
+  await click("恢复默认规则"); await click("保存配置");
+  await waitFor(() => hasText("配置保存成功"), "upstream defaults restored");
+  assert.equal(saves.at(-1).upstream_error_rules, null);
+  assert.deepEqual(settings.retry_error_codes, []);
+  await click("关闭");
+  envLocked = ["upstream_error_rules"]; settings.upstream_error_rules = upstreamPreset;
+  await click("刷新配置");
+  await waitFor(() => hasText("已由环境变量锁定"), "locked upstream rules");
+  assert.equal(await evaluate("document.querySelector('#upstream_error_rules button') == null"), true);
+  delete settings.upstream_error_rules; envLocked = []; await click("刷新配置");
+  await waitFor(() => evaluate(`!!${button("自定义规则")}`), "unlocked upstream rules");
 
   // Identity mappings reuse the editor, with literal names and their own validation.
   await viewport(1440, 1000);
@@ -463,9 +528,10 @@ try {
   empty = true; await click("刷新状态"); await waitFor(() => hasText("没有凭证"), "empty list");
   assert.deepEqual(unexpected, []); assert.deepEqual(exceptions, []);
   const report = { passed: true, checked: checks.length, peakConcurrency: peak, summaries,
-    configSaves: saves.length, modelRefreshes: modelChecks.length, modelPeak, paidRefreshes: paidRefreshes.length, deduplicationRequests: dedupRequests.length, captures,
-    states: ["model list", "model empty", "model failure", "model refresh", "model long names", "Paid refresh", "model batch stop", "model batch partial failure", "selected", "running", "partial failure", "stopped", "unmount", "saved setting", "keyboard", "mobile", "landscape", "reduced motion", "empty",
-      "invalid code drafts", "normalized code save", "empty codes", "environment lock",
+     configSaves: saves.length, modelRefreshes: modelChecks.length, modelPeak, deduplicationRequests: dedupRequests.length,
+     credentialDiagnostics: diagnostics.length, captures,
+    states: ["model list", "model empty", "model failure", "model refresh", "model long names", "removed Paid UI", "model selection setting", "model batch stop", "model batch partial failure", "selected", "running", "partial failure", "stopped", "unmount", "saved setting", "keyboard", "mobile", "landscape", "reduced motion", "empty",
+       "invalid code drafts", "normalized code save", "empty codes", "environment lock", "upstream rule defaults", "custom upstream rules", "restore upstream rules", "locked upstream rules", "credential diagnostic outcomes",
       "identity migration", "identity mapping edit", "identity empty replacement", "identity invalid name", "identity duplicate names",
       "identity save", "identity saved scroll position", "identity empty rules", "identity defaults off", "identity defaults on", "identity cloak independent", "identity environment lock",
       "selected deduplication", "changed selection", "all deduplication", "dedup preview", "conflict", "scan cancellation", "scan error", "no duplicates", "cleanup"] };

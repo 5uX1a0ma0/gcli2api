@@ -1007,15 +1007,25 @@ async def gemini_stream_to_anthropic_stream(
             usage["output_tokens_details"] = {"thinking_tokens": reasoning_tokens}
         return usage
 
+    def stream_error(data: Any) -> bytes:
+        error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(error, dict):
+            message = error.get("message", "Upstream stream error")
+            error_type = error.get("type", "api_error") if data.get("type") == "error" else "api_error"
+        else:
+            message, error_type = error or "Upstream stream error", "api_error"
+        return _sse_event("error", {"type": "error", "error": {"type": error_type, "message": str(message)}})
+
     # 处理流式数据
     try:
         async for chunk in gemini_stream:
             # 检查是否是 Response 对象（错误情况）
             if isinstance(chunk, Response):
-                log.warning(f"[GEMINI_TO_ANTHROPIC] 收到 Response 对象，状态码: {chunk.status_code}，直接转发错误")
-                # 直接转发错误响应内容，不做格式转换
-                error_content = chunk.body if isinstance(chunk.body, bytes) else chunk.body.encode('utf-8')
-                yield error_content
+                try:
+                    data = json.loads(chunk.body)
+                except (TypeError, ValueError):
+                    data = None
+                yield stream_error(data)
                 return
 
             # finishReason 之后的残余块只消费不转换：
@@ -1046,6 +1056,10 @@ async def gemini_stream_to_anthropic_stream(
                 response = data["response"]
             else:
                 response = data
+
+            if isinstance(response, dict) and "error" in response:
+                yield stream_error(response)
+                return
 
             candidate = (response.get("candidates", []) or [{}])[0] or {}
             parts = (candidate.get("content", {}) or {}).get("parts", []) or []

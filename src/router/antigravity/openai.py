@@ -7,6 +7,7 @@ OpenAI Router - Handles OpenAI format API requests via Antigravity
 import json
 import sys
 import uuid
+from contextlib import aclosing
 from pathlib import Path
 
 # 添加项目根目录到Python路径
@@ -41,7 +42,7 @@ from src.router.stream_passthrough import (
 from src.models import OpenAIChatCompletionRequest, model_to_dict
 
 # 本地模块 - API 层
-from src.api.antigravity import non_stream_request, stream_request
+from src.api.antigravity import GenerationContext, non_stream_request, stream_request
 
 # 本地模块 - 转换器
 from src.converter.openai2gemini import (
@@ -180,72 +181,62 @@ async def chat_completions(
         # 首先对payload应用反截断指令
         anti_truncation_payload = apply_anti_truncation(api_request)
 
-        first_attempt_stream = stream_request(body=anti_truncation_payload, native=False, log_ctx=log_ctx)
-        try:
-            first_chunk = await read_first_async_item(first_attempt_stream)
-        except StopAsyncIteration:
-            return
-
-        if isinstance(first_chunk, Response):
-            yield first_chunk
-            return
-
-        first_attempt_pending = True
+        context = GenerationContext()
 
         async def stream_request_wrapper(payload):
-            nonlocal first_attempt_pending
+            return StreamingResponse(
+                stream_request(body=payload, native=False, log_ctx=log_ctx, context=context),
+                media_type="text/event-stream",
+            )
 
-            if first_attempt_pending:
-                first_attempt_pending = False
-                stream_gen = prepend_async_item(first_chunk, first_attempt_stream)
-            else:
-                stream_gen = stream_request(body=payload, native=False, log_ctx=log_ctx)
-
-            return StreamingResponse(stream_gen, media_type="text/event-stream")
-
-        # 创建反截断处理器
         processor = AntiTruncationStreamProcessor(
-            stream_request_wrapper,
-            anti_truncation_payload,
-            max_attempts,
+            stream_request_wrapper, anti_truncation_payload, max_attempts, strict=True,
         )
 
         # 转换为 OpenAI 格式
         response_id = str(uuid.uuid4())
 
         # 直接迭代 process_stream() 生成器，并转换为 OpenAI 格式
-        async for chunk in processor.process_stream():
-            if not chunk:
-                continue
-
-            # 解析 Gemini SSE 格式
-            chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
-
-            # 跳过空行
-            if not chunk_str.strip():
-                continue
-
-            # 处理 [DONE] 标记
-            if chunk_str.strip() == "data: [DONE]":
-                yield "data: [DONE]\n\n".encode('utf-8')
-                return
-
-            # 解析 "data: {...}" 格式
-            if chunk_str.startswith("data: "):
-                try:
-                    # 转换为 OpenAI 格式
-                    openai_chunk_str = convert_gemini_to_openai_stream(
-                        chunk_str,
-                        real_model,
-                        response_id
-                    )
-
-                    if openai_chunk_str:
-                        yield openai_chunk_str.encode('utf-8')
-
-                except Exception as e:
-                    log.error(f"Failed to convert chunk: {e}")
+        async with aclosing(processor.process_stream()) as source:
+            async for chunk in source:
+                if isinstance(chunk, Response):
+                    yield chunk
+                    return
+                if not chunk:
                     continue
+
+                # 解析 Gemini SSE 格式
+                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+
+                # 跳过空行
+                if not chunk_str.strip():
+                    continue
+
+                # 处理 [DONE] 标记
+                if chunk_str.strip() == "data: [DONE]":
+                    yield "data: [DONE]\n\n".encode('utf-8')
+                    return
+
+                # 解析 "data: {...}" 格式
+                if chunk_str.startswith("data: "):
+                    try:
+                        payload = json.loads(chunk_str[6:])
+                        if isinstance(payload, dict) and "error" in payload:
+                            yield chunk_str.encode("utf-8")
+                            continue
+                        # 转换为 OpenAI 格式
+                        openai_chunk_str = convert_gemini_to_openai_stream(
+                            chunk_str,
+                            real_model,
+                            response_id
+                        )
+
+                        if openai_chunk_str:
+                            yield openai_chunk_str.encode('utf-8')
+
+                    except Exception as e:
+                        log.error(f"Failed to convert chunk: {e}")
+                        continue
 
         # 发送结束标记
         yield "data: [DONE]\n\n".encode('utf-8')
@@ -260,59 +251,61 @@ async def chat_completions(
             return
 
         if isinstance(first_chunk, Response):
+            await stream_gen.aclose()
             yield first_chunk
             return
 
         response_id = str(uuid.uuid4())
 
         # yield所有数据,处理可能的错误Response
-        async for chunk in prepend_async_item(first_chunk, stream_gen):
-            # 检查是否是Response对象（错误情况）
-            if isinstance(chunk, Response):
-                # 将Response转换为SSE格式的错误消息
-                try:
-                    error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
-                    gemini_error = json.loads(error_content.decode('utf-8'))
-                    # 转换为 OpenAI 格式错误
-                    openai_error = convert_gemini_to_openai_response(
-                        gemini_error,
-                        real_model,
-                        chunk.status_code
-                    )
-                    yield f"data: {json.dumps(openai_error)}\n\n".encode('utf-8')
-                except Exception:
-                    yield f"data: {json.dumps({'error': 'Stream error'})}\n\n".encode('utf-8')
-                yield b"data: [DONE]\n\n"
-                return
-            else:
-                # 正常的bytes数据，转换为 OpenAI 格式
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
-
-                # 跳过空行
-                if not chunk_str.strip():
-                    continue
-
-                # 处理 [DONE] 标记
-                if chunk_str.strip() == "data: [DONE]":
-                    yield "data: [DONE]\n\n".encode('utf-8')
-                    return
-
-                # 解析并转换 Gemini chunk 为 OpenAI 格式
-                if chunk_str.startswith("data: "):
+        async with aclosing(prepend_async_item(first_chunk, stream_gen)) as source:
+            async for chunk in source:
+                # 检查是否是Response对象（错误情况）
+                if isinstance(chunk, Response):
+                    # 将Response转换为SSE格式的错误消息
                     try:
-                        # 转换为 OpenAI 格式
-                        openai_chunk_str = convert_gemini_to_openai_stream(
-                            chunk_str,
+                        error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
+                        gemini_error = json.loads(error_content.decode('utf-8'))
+                        # 转换为 OpenAI 格式错误
+                        openai_error = convert_gemini_to_openai_response(
+                            gemini_error,
                             real_model,
-                            response_id
+                            chunk.status_code
                         )
+                        yield f"data: {json.dumps(openai_error)}\n\n".encode('utf-8')
+                    except Exception:
+                        yield f"data: {json.dumps({'error': 'Stream error'})}\n\n".encode('utf-8')
+                    yield b"data: [DONE]\n\n"
+                    return
+                else:
+                    # 正常的bytes数据，转换为 OpenAI 格式
+                    chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
 
-                        if openai_chunk_str:
-                            yield openai_chunk_str.encode('utf-8')
-
-                    except Exception as e:
-                        log.error(f"Failed to convert chunk: {e}")
+                    # 跳过空行
+                    if not chunk_str.strip():
                         continue
+
+                    # 处理 [DONE] 标记
+                    if chunk_str.strip() == "data: [DONE]":
+                        yield "data: [DONE]\n\n".encode('utf-8')
+                        return
+
+                    # 解析并转换 Gemini chunk 为 OpenAI 格式
+                    if chunk_str.startswith("data: "):
+                        try:
+                            # 转换为 OpenAI 格式
+                            openai_chunk_str = convert_gemini_to_openai_stream(
+                                chunk_str,
+                                real_model,
+                                response_id
+                            )
+
+                            if openai_chunk_str:
+                                yield openai_chunk_str.encode('utf-8')
+
+                        except Exception as e:
+                            log.error(f"Failed to convert chunk: {e}")
+                            continue
 
         # 发送结束标记
         yield "data: [DONE]\n\n".encode('utf-8')

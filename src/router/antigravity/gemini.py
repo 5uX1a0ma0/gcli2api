@@ -7,6 +7,7 @@ Gemini Router - Handles native Gemini format API requests (Antigravity backend)
 import json
 import sys
 import traceback
+from contextlib import aclosing
 from pathlib import Path as _PathlibPath
 
 # 添加项目根目录到Python路径
@@ -42,7 +43,7 @@ from src.router.stream_passthrough import (
 from src.models import GeminiRequest, model_to_dict
 
 # 本地模块 - API 层
-from src.api.antigravity import non_stream_request, stream_request
+from src.api.antigravity import GenerationContext, non_stream_request, stream_request
 
 # 本地模块 - 转换器
 from src.converter.antigravity_fix import normalize_antigravity_request
@@ -200,71 +201,55 @@ async def stream_generate_content(
         # 首先对payload应用反截断指令
         anti_truncation_payload = apply_anti_truncation(api_request)
 
-        first_attempt_stream = stream_request(body=anti_truncation_payload, native=False, log_ctx=log_ctx)
-        try:
-            first_chunk = await read_first_async_item(first_attempt_stream)
-        except StopAsyncIteration:
-            return
-
-        if isinstance(first_chunk, Response):
-            yield first_chunk
-            return
-
-        first_attempt_pending = True
+        context = GenerationContext()
 
         async def stream_request_wrapper(payload):
-            nonlocal first_attempt_pending
+            return StreamingResponse(
+                stream_request(body=payload, native=False, log_ctx=log_ctx, context=context),
+                media_type="text/event-stream",
+            )
 
-            if first_attempt_pending:
-                first_attempt_pending = False
-                stream_gen = prepend_async_item(first_chunk, first_attempt_stream)
-            else:
-                stream_gen = stream_request(body=payload, native=False, log_ctx=log_ctx)
-            return StreamingResponse(stream_gen, media_type="text/event-stream")
-
-        # 创建反截断处理器
         processor = AntiTruncationStreamProcessor(
-            stream_request_wrapper,
-            anti_truncation_payload,
-            max_attempts,
+            stream_request_wrapper, anti_truncation_payload, max_attempts, strict=True,
         )
 
         # 迭代 process_stream() 生成器，并展开 response 包装
-        async for chunk in processor.process_stream():
-            if isinstance(chunk, (str, bytes)):
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+        async with aclosing(processor.process_stream()) as source:
+            async for chunk in source:
+                if isinstance(chunk, (str, bytes)):
+                    chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
 
-                # 解析并展开 response 包装
-                if chunk_str.startswith("data: "):
-                    json_str = chunk_str[6:].strip()
+                    # 解析并展开 response 包装
+                    if chunk_str.startswith("data: "):
+                        json_str = chunk_str[6:].strip()
 
-                    # 跳过 [DONE] 标记
-                    if json_str == "[DONE]":
-                        yield chunk
-                        continue
-
-                    try:
-                        # 解析JSON
-                        data = json.loads(json_str)
-
-                        # 展开 response 包装
-                        if "response" in data and "candidates" not in data:
-                            log.debug(f"[ANTIGRAVITY-ANTI-TRUNCATION] 展开response包装")
-                            unwrapped_data = data["response"]
-                            # 重新构建SSE格式
-                            yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
-                        else:
-                            # 已经是展开的格式，直接返回
+                        # 跳过 [DONE] 标记
+                        if json_str == "[DONE]":
                             yield chunk
-                    except json.JSONDecodeError:
-                        # JSON解析失败，直接返回原始chunk
+                            continue
+
+                        try:
+                            # 解析JSON
+                            data = json.loads(json_str)
+
+                            # 展开 response 包装
+                            if "response" in data and "candidates" not in data:
+                                log.debug(f"[ANTIGRAVITY-ANTI-TRUNCATION] 展开response包装")
+                                unwrapped_data = data["response"]
+                                # 重新构建SSE格式
+                                yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
+                            else:
+                                # 已经是展开的格式，直接返回
+                                yield chunk
+                        except json.JSONDecodeError:
+                            # JSON解析失败，直接返回原始chunk
+                            yield chunk
+                    else:
+                        # 不是SSE格式，直接返回
                         yield chunk
                 else:
-                    # 不是SSE格式，直接返回
+                    # 其他类型，直接返回
                     yield chunk
-            else:
-                # 其他类型，直接返回
-                yield chunk
 
     # ========== 普通流式生成器 ==========
     async def normal_stream_generator():
@@ -285,56 +270,58 @@ async def stream_generate_content(
             return
 
         if isinstance(first_chunk, Response):
+            await stream_gen.aclose()
             yield first_chunk
             return
 
         # 展开 response 包装
-        async for chunk in prepend_async_item(first_chunk, stream_gen):
-            # 检查是否是Response对象（错误情况）
-            if isinstance(chunk, Response):
-                # 将Response转换为SSE格式的错误消息
-                try:
-                    error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
-                    error_json = json.loads(error_content.decode('utf-8'))
-                except Exception:
-                    error_json = {"error": {"code": chunk.status_code, "message": "upstream error", "status": "ERROR"}}
-                log.error(f"[ANTIGRAVITY STREAM] 返回错误给客户端: status={chunk.status_code}, error={str(error_json)[:200]}")
-                yield f"data: {json.dumps(error_json)}\n\n".encode('utf-8')
-                yield b"data: [DONE]\n\n"
-                return
-
-            # 处理SSE格式的chunk
-            if isinstance(chunk, (str, bytes)):
-                chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
-
-                # 解析并展开 response 包装
-                if chunk_str.startswith("data: "):
-                    json_str = chunk_str[6:].strip()
-
-                    # 跳过 [DONE] 标记
-                    if json_str == "[DONE]":
-                        yield chunk
-                        continue
-
+        async with aclosing(prepend_async_item(first_chunk, stream_gen)) as source:
+            async for chunk in source:
+                # 检查是否是Response对象（错误情况）
+                if isinstance(chunk, Response):
+                    # 将Response转换为SSE格式的错误消息
                     try:
-                        # 解析JSON
-                        data = json.loads(json_str)
+                        error_content = chunk.body if isinstance(chunk.body, bytes) else (chunk.body or b'').encode('utf-8')
+                        error_json = json.loads(error_content.decode('utf-8'))
+                    except Exception:
+                        error_json = {"error": {"code": chunk.status_code, "message": "upstream error", "status": "ERROR"}}
+                    log.error(f"[ANTIGRAVITY STREAM] 返回错误给客户端: status={chunk.status_code}, error={str(error_json)[:200]}")
+                    yield f"data: {json.dumps(error_json)}\n\n".encode('utf-8')
+                    yield b"data: [DONE]\n\n"
+                    return
 
-                        # 展开 response 包装
-                        if "response" in data and "candidates" not in data:
-                            log.debug(f"[ANTIGRAVITY] 展开response包装")
-                            unwrapped_data = data["response"]
-                            # 重新构建SSE格式
-                            yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
-                        else:
-                            # 已经是展开的格式，直接返回
+                # 处理SSE格式的chunk
+                if isinstance(chunk, (str, bytes)):
+                    chunk_str = chunk.decode('utf-8') if isinstance(chunk, bytes) else chunk
+
+                    # 解析并展开 response 包装
+                    if chunk_str.startswith("data: "):
+                        json_str = chunk_str[6:].strip()
+
+                        # 跳过 [DONE] 标记
+                        if json_str == "[DONE]":
                             yield chunk
-                    except json.JSONDecodeError:
-                        # JSON解析失败，直接返回原始chunk
+                            continue
+
+                        try:
+                            # 解析JSON
+                            data = json.loads(json_str)
+
+                            # 展开 response 包装
+                            if "response" in data and "candidates" not in data:
+                                log.debug(f"[ANTIGRAVITY] 展开response包装")
+                                unwrapped_data = data["response"]
+                                # 重新构建SSE格式
+                                yield f"data: {json.dumps(unwrapped_data, ensure_ascii=False)}\n\n".encode('utf-8')
+                            else:
+                                # 已经是展开的格式，直接返回
+                                yield chunk
+                        except json.JSONDecodeError:
+                            # JSON解析失败，直接返回原始chunk
+                            yield chunk
+                    else:
+                        # 不是SSE格式，直接返回
                         yield chunk
-                else:
-                    # 不是SSE格式，直接返回
-                    yield chunk
 
     # ========== 根据模式选择生成器 ==========
     if use_anti_truncation:
