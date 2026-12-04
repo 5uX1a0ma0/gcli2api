@@ -637,12 +637,12 @@ for part in response.candidates[0].content.parts:
 
 ```bash
 cd frontend
-npm install
-npm run dev     # 開発モード、ポート3000、バックエンドAPIをプロキシ
-npm run build    # dist/ にビルド（本番で使用）
+pnpm install --frozen-lockfile
+pnpm dev       # 開発モード、ポート3000、バックエンドAPIをプロキシ
+pnpm build     # バックエンドを直接起動する前に ../dist/ へビルド
 ```
 
-バックエンドは `dist/` のコンパイル済み静的ファイルを直接配信します。Node.jsランタイムは不要です。
+Docker イメージのビルド時にはフロントエンドも自動でビルドされます。Docker を使用しない場合は先にビルドしてください。実行時に Node.js は不要です。
 
 ## 💬 コミュニティ
 

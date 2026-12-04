@@ -18,7 +18,7 @@
 
 每个生成请求读取一次候选快照，使用前逐项重读当前记录。排除已禁用、目标家族正在冷却或本次请求已排除的凭证后，依次尝试已确认支持且 Token 可用的凭证、已确认支持但需刷新 Token 的凭证、能力未知的凭证。最多为两个未知候选探测；已确认支持的凭证不占这两个名额。从第一次需要刷新或探测起共用 15 秒，排队、OAuth 刷新、模型发现和等待重试均计入。补查成功但上游不再返回目标模型时，该凭证不参与此次生成。
 
-随机模式在同一候选层随机选择；会话缓存和 sticky 模式优先复用符合目标模型要求的原绑定。本次请求临时排除某凭证不会覆盖其绑定。Tier 只作为元信息，不决定模型能力或账号优先级。
+随机模式不保留绑定；会话缓存和 sticky 模式优先复用符合目标模型要求的原绑定。本次请求临时排除某凭证不会覆盖其绑定。配置管理可开启「优先选择支持模型较少的账号」（`PREFER_FEWER_MODELS`，默认关闭）：在同一优先层的已验证候选内，按当前有效的上游模型数量升序选择，同数随机。不增加上游请求，也不改变 Token 可用性、已有绑定和同账号重试的优先级。Tier 只作为元信息，不决定模型能力或账号优先级。
 
 旧 `disabled_credential_models` 表及其数据只为回滚保留，不再写入、读取或合并用于路由、模型展示或并集。生成或发现的 404 不会新增临时或永久模型禁用，也不会删除当前模型能力。生成 404 默认返回原始错误；只有成功发现的结果才更新能力列表。
 
@@ -55,7 +55,7 @@
 
 ## 面板和兼容
 
-- `POST /creds/refresh-models/{email}` 手动刷新并返回模型列表、数量和检查时间。
+- `POST /creds/refresh-models/{email}` 手动刷新并返回模型列表、数量和检查时间。Tier 来自独立的 `loadCodeAssist` 请求，模型刷新和模型查询不查 Tier。登录、检验凭证，以及导入时缺少 Project ID 或可识别 Tier 的流程继续复用现有查询。支持 Free、Plus、Pro、Ultra；上游档位无法识别时保留已有的档位，新账号显示未知。
 - `/creds/batch-action` 接受 `refresh_models`；面板批量刷新复用批量任务的进度、停止和互斥逻辑。
 - 凭证摘要提供有效 `supported_models` 和 `models_checked_at`。模型弹窗展示数量、时间、列表、刷新和错误状态，支持键盘、手机和横屏。
 - 模型列表查询补查能力未知且不在退避期的启用凭证后返回已确认模型的并集，不受生成请求的两个探测名额限制。家族冷却和旧模型禁用归档不影响展示。
@@ -63,29 +63,3 @@
 - 导出增加 `supported_models` 和 `models_checked_at`，旧格式仍可导入。同上下文已有的有效数据库能力不被导入列表覆盖。
 - 去重合并模型冷却，不合并不同凭证的能力列表或旧模型禁用归档。归档仍留在原邮箱下；保留项的授权或 Project ID 改变后，原能力失效。
 - SQLite 和 PostgreSQL 启动时补齐能力列和 `credential_revision`，并移除旧 `paid` / `paid_checked_at` 字段及 `free_account_priority_enabled` 配置；保留凭证、其他配置、请求日志和旧模型禁用归档。旧免费优先环境变量不再参与配置，旧面板提交该配置时忽略它。
-
-## 本次验证
-
-后端全量回归 735 项通过，未设置 `GCLI_TEST_POSTGRESQL_URI`，跳过 1 项 PostgreSQL 迁移测试。10 项 Node 单测、`pnpm build` 和 Chromium 面板回归均通过。上游 HTTP/OAuth 响应均为模拟，没有对真实账号发起生成或能力探测。
-
-## 历史验证记录（2026-11-23）
-
-Python 使用仓库现有 `.venv/Scripts/python.exe`，前端使用 `pnpm`，没有更换依赖管理方式或创建虚拟环境。
-
-```bash
-# GCLI_TEST_POSTGRESQL_URI 必须指向隔离的测试数据库
-GCLI_TEST_POSTGRESQL_URI=<isolated-test-uri> .venv/Scripts/python.exe -m pytest tests -q --tb=short
-node --test tests/test_batch_verification.mjs tests/test_error_codes.mjs tests/test_prompt_rewrite_rules.mjs
-cd frontend
-pnpm build
-cd ..
-node tests/credential-browser.mjs
-```
-
-回归覆盖按模型分配账号、会话和粘性绑定、模型刷新、永久禁用、限流冷却、数据库迁移、凭证去重和身份改写。浏览器覆盖模型弹窗、成功空列表、刷新失败与恢复、批量刷新停止/部分失败、批量校验、配置保存、键盘、桌面、手机、横屏及减少动态效果。
-
-后端 693 项通过，SQLite 和隔离 PostgreSQL 16 上的旧字段清理、能力补列和数据保留均通过验证。Node 回归和 `pnpm build` 通过；浏览器回归通过并保存 31 张截图，确认旧标记、筛选、优先级开关和识别请求均已移除。
-
-浏览器脚本将报告和截图保存到 `/tmp/gcli-credential-browser-proof/`。后端全量回归输出为 `/tmp/gcli-paid-removal-python-tests-final.log`。`dist` 由本次 `pnpm build` 重新生成。
-
-当时的验证使用模拟上游 HTTP/OAuth 响应，没有对真实账号发起生成或能力探测。

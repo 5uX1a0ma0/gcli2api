@@ -62,34 +62,11 @@ cp .env.example .env
 
 ### Development Workflow
 
-```bash
-# Run tests
-make test
-
-# Format code
-make format
-
-# Run linters
-make lint
-
-# Run the application locally
-make run
-```
+Build the frontend with `pnpm install --frozen-lockfile` and `pnpm build` from `frontend/` before starting the backend directly. Docker builds it automatically.
 
 ### Testing
 
-We use pytest for testing. All new features should include appropriate tests.
-
-```bash
-# Run all tests
-make test
-
-# Run with coverage
-make test-cov
-
-# Run specific test file
-python -m pytest test_tool_calling.py -v
-```
+The local regression suite is not included in this branch. In a workspace that has the suite, run `pytest tests` using the project's virtual environment.
 
 ### Code Style
 
@@ -120,9 +97,8 @@ agy2api/
 │   ├── openai_transfer.py # Format conversion
 │   ├── storage/           # Storage backends (Redis, MongoDB, Postgres, File)
 │   └── ...
-├── dist/                  # Compiled frontend static files
-├── tests/                 # Test directory (to be created)
-├── test_*.py             # Test files (root level)
+├── frontend/              # Frontend source and pnpm lockfile
+├── dist/                  # Generated frontend assets (not tracked)
 ├── web.py                # Main application entry point
 ├── config.py             # Configuration management
 └── requirements.txt      # Production dependencies

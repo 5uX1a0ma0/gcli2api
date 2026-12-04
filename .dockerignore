@@ -10,8 +10,10 @@ __pycache__/
 .claude/
 .pytest_cache/
 frontend/node_modules/
+dist/
 creds/
 data/
+antigravity_credentials*.zip
 *.log
 log.txt
 .env

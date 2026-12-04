@@ -41,7 +41,7 @@ async def get_callback_port():
     return int(await get_config_value("oauth_callback_port", "11451", "OAUTH_CALLBACK_PORT"))
 
 
-def _prepare_credentials_data(credentials: Credentials, project_id: str, subscription_tier: str = None) -> Dict[str, Any]:
+def _prepare_credentials_data(credentials: Credentials, project_id: str) -> Dict[str, Any]:
     """准备凭证数据字典（Antigravity模式）"""
     creds_data = {
         "client_id": ANTIGRAVITY_CLIENT_ID,
@@ -379,18 +379,14 @@ async def _save_antigravity_credential(
         project_id = DEFAULT_PROJECT_ID
         log.warning(f"无法从API获取project_id，使用默认project_id: {project_id}")
 
-    # tier 获取失败时兜底为 free（避免 None 入库）
-    if not subscription_tier:
-        subscription_tier = "free"
-        log.warning("无法从API获取订阅等级，tier 兜底为 free")
-
-    # 保存凭证（email 为唯一键，同邮箱自动覆盖去重）
+    # 保存凭证；未识别订阅等级时保留同邮箱的旧值。
     database = await get_database()
-    creds_data = _prepare_credentials_data(
-        credentials, project_id, subscription_tier=subscription_tier
-    )
+    creds_data = _prepare_credentials_data(credentials, project_id)
     creds_data["tier"] = subscription_tier
     await database.store_credential(email, creds_data)
+    if not subscription_tier:
+        subscription_tier = (await database.get_credential_state(email)).get("tier", "unknown")
+        creds_data["tier"] = subscription_tier
 
     # 创建默认状态记录
     try:
@@ -398,8 +394,6 @@ async def _save_antigravity_credential(
             "error_codes": [],
             "disabled": False,
             "last_success": time.time(),
-            "tier": subscription_tier,
-            "project_id": project_id,
         }
         await database.update_credential_state(email, default_state)
         log.info(f"凭证已保存: {email} (tier={subscription_tier})")

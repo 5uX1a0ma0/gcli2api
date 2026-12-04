@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from log import log
+from src.subscription_tiers import TIERS, normalize_tier
 
 
 # ====================== ORM 模型 ======================
@@ -76,8 +77,8 @@ class AntigravityCredential(Base):
     models_context: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     models_retry_after: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
-    # tier 状态 (free/pro/ultra)
-    tier: Mapped[Optional[str]] = mapped_column(String(32), default="pro")
+    # 账号订阅档位，不代表模型能力。
+    tier: Mapped[Optional[str]] = mapped_column(String(32), default="unknown")
 
     # 时间戳
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
@@ -473,7 +474,7 @@ class Database:
             project_id = credential_data.get("project_id") or ""
             expiry_val = credential_data.get("expiry") or ""
             expiry = expiry_val.isoformat() if hasattr(expiry_val, "isoformat") else str(expiry_val)
-            tier = credential_data.get("tier")
+            tier = normalize_tier(credential_data.get("tier"))
             supported_models = credential_data.get("supported_models")
 
             if row:
@@ -510,7 +511,7 @@ class Database:
                     project_id=project_id,
                     expiry=expiry,
                     credential_revision=uuid4().hex,
-                    tier=tier or "pro",
+                    tier=tier or "unknown",
                     supported_models=_dump_json(supported_models) if isinstance(supported_models, list) else "[]",
                     last_success=time.time(),
                 ))
@@ -692,8 +693,8 @@ class Database:
 
     async def get_model_candidate_snapshot(
         self, model_name: str, api_url: str,
-    ) -> tuple[list[tuple[str, dict]], list[tuple[str, dict]]]:
-        """单次查询返回明确支持和能力未知的候选；凭证字典只供内部选取使用。"""
+    ) -> tuple[list[tuple[str, int]], list[str]]:
+        """单次查询返回匹配账号及其模型数，以及能力未知的账号。"""
         cd_group = get_cooldown_group(model_name) if model_name else None
         async with self.session() as s:
             rows = (await s.execute(select(
@@ -702,19 +703,18 @@ class Database:
                 AntigravityCredential.models_checked_at, AntigravityCredential.models_context,
                 AntigravityCredential.models_retry_after, AntigravityCredential.access_token,
                 AntigravityCredential.project_id, AntigravityCredential.refresh_token,
-                AntigravityCredential.client_id, AntigravityCredential.client_secret,
-                AntigravityCredential.expiry,
             ).where(AntigravityCredential.disabled.is_(False)).order_by(AntigravityCredential.id))).all()
         now = time.time()
         matched, unknown = [], []
         for row in rows:
             if _model_cooldown_active(row.model_cooldowns, cd_group, now):
                 continue
-            support = _credential_supports_model(_models_info(row, api_url, now=now), model_name)
+            info = _models_info(row, api_url, now=now)
+            support = _credential_supports_model(info, model_name)
             if support is True:
-                matched.append((row.email, _row_to_credential_dict(row)))
+                matched.append((row.email, len(info["supported_models"] or ())))
             elif support is None:
-                unknown.append((row.email, _row_to_credential_dict(row)))
+                unknown.append(row.email)
         return matched, unknown
 
     async def get_model_candidate_by_email(
@@ -743,12 +743,12 @@ class Database:
         api_url = await _models_api_url(api_url)
         excluded = set(excluded_emails or ()) | set(exclude_emails or ())
         matched, unknown = await self.get_model_candidate_snapshot(model_name or "", api_url)
-        pool = [row for row in matched if row[0] not in excluded] or [
-            row for row in unknown if row[0] not in excluded
+        pool = [email for email, _ in matched if email not in excluded] or [
+            email for email in unknown if email not in excluded
         ]
         if not pool:
             return None
-        picked_email = random.choice(pool)[0]
+        picked_email = random.choice(pool)
         return await self.get_available_credential_by_email(picked_email, model_name, api_url)
 
     async def get_available_credential_by_email(
@@ -865,7 +865,7 @@ class Database:
                 "last_success": row.last_success or time.time(),
                 "email": row.email,
                 "model_cooldowns": _load_json(row.model_cooldowns, {}),
-                "tier": row.tier or "pro",
+                "tier": normalize_tier(row.tier) or "unknown",
                 "project_id": row.project_id or "",
             }
 
@@ -886,7 +886,7 @@ class Database:
                     "last_success": row.last_success or time.time(),
                     "email": row.email,
                     "model_cooldowns": cooldowns,
-                    "tier": row.tier or "pro",
+                    "tier": normalize_tier(row.tier) or "unknown",
                     "project_id": row.project_id or "",
                 }
             return states
@@ -975,10 +975,10 @@ class Database:
                     "model_cooldowns": active_cooldowns,
                     "supported_models": info["supported_models"],
                     "models_checked_at": info["models_checked_at"],
-                    "tier": row.tier or "pro",
+                    "tier": normalize_tier(row.tier) or "unknown",
                     "project_id": row.project_id or "",
                 }
-                if tier_filter and tier_filter in ("free", "pro", "ultra"):
+                if tier_filter in TIERS:
                     if summary["tier"] != tier_filter:
                         continue
                 if cooldown_filter == "in_cooldown" and not active_cooldowns:

@@ -17,6 +17,7 @@ from config import (
 from log import log
 
 from src.httpx_client import get_async, post_async
+from src.subscription_tiers import load_code_assist_tier
 from src.upstream_errors import UpstreamFailure, parse_upstream_failure
 
 
@@ -418,7 +419,7 @@ async def fetch_project_id_and_tier(
 
     Returns:
         (project_id, subscription_tier)
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
+        subscription_tier 可能是 "free", "plus", "pro", "ultra" 或 None
     """
     headers = {
         'User-Agent': user_agent,
@@ -427,33 +428,9 @@ async def fetch_project_id_and_tier(
         'Accept-Encoding': 'gzip'
     }
 
-    def _map_raw_tier(raw_tier: Optional[str]) -> Optional[str]:
-        """将 loadCodeAssist 返回的 raw tier 按关键词映射为统一 tier。"""
-        if not raw_tier:
-            return None
-
-        lowered = raw_tier.lower()
-        if "ultra" in lowered:
-            return "ultra"
-        if "pro" in lowered:
-            return "pro"
-        if "free" in lowered:
-            return "free"
-
-        return "free"
-
     subscription_tier = None
-
-    # 步骤 1: 尝试 loadCodeAssist
     try:
-        project_id, raw_tier = await _try_load_code_assist(api_base_url, headers)
-        subscription_tier = _map_raw_tier(raw_tier)
-
-        if raw_tier:
-            log.info(
-                f"[fetch_project_id_and_tier] Raw tier '{raw_tier}' mapped to '{subscription_tier}'"
-            )
-
+        project_id, subscription_tier = await _try_load_code_assist(api_base_url, headers)
         if project_id:
             return project_id, subscription_tier
 
@@ -476,7 +453,7 @@ async def _try_load_code_assist(
 
     Returns:
         (project_id, subscription_tier) 元组
-        subscription_tier 可能是 "FREE", "PRO", "ULTRA" 或 None
+        subscription_tier 可能是 "free", "plus", "pro", "ultra" 或 None
     """
     request_url = f"{api_base_url.rstrip('/')}/v1internal:loadCodeAssist"
     request_body = {
@@ -504,21 +481,10 @@ async def _try_load_code_assist(
         data = response.json()
         log.debug(f"[loadCodeAssist] Response JSON keys: {list(data.keys())}")
 
-        # 提取订阅等级 - 优先使用 paidTier（更准确反映实际权益）
-        paid_tier = data.get("paidTier", {})
-        current_tier = data.get("currentTier", {})
-
-        # paidTier.id 优先，然后是 currentTier.id
-        subscription_tier = None
-        if isinstance(paid_tier, dict) and paid_tier.get("id"):
-            subscription_tier = paid_tier.get("id")
-            log.info(f"[loadCodeAssist] Found paidTier: {subscription_tier}")
-        elif isinstance(current_tier, dict) and current_tier.get("id"):
-            subscription_tier = current_tier.get("id")
-            log.info(f"[loadCodeAssist] Found currentTier: {subscription_tier}")
+        subscription_tier = load_code_assist_tier(data)
 
         # 检查是否有 currentTier（表示用户已激活）
-        if current_tier:
+        if data.get("currentTier"):
             log.info("[loadCodeAssist] User is already activated")
 
             # 使用服务器返回的 project_id
@@ -531,7 +497,7 @@ async def _try_load_code_assist(
             return None, subscription_tier
         else:
             log.info("[loadCodeAssist] User not activated yet (no currentTier)")
-            return None, None
+            return None, subscription_tier
     else:
         log.warning(f"[loadCodeAssist] Failed: HTTP {response.status_code}")
         log.warning(f"[loadCodeAssist] Response body: {response.text[:500]}")

@@ -20,6 +20,7 @@ from log import log
 from config import (
     get_antigravity_api_url,
     get_credential_select_mode,
+    get_prefer_fewer_models,
     get_retry_429_enabled,
     get_retry_429_interval,
     get_upstream_max_retries,
@@ -65,9 +66,14 @@ class CredentialSelection:
     async def candidates(self, database) -> tuple[list[str], list[str]]:
         if self.snapshot is None:
             known, unknown = await database.get_model_candidate_snapshot(self.model_name or "", self.api_url)
-            self.snapshot = ([email for email, _ in known], [email for email, _ in unknown])
-            for pool in self.snapshot:
-                random.shuffle(pool)
+            known_emails = [email for email, _ in known]
+            random.shuffle(known_emails)
+            random.shuffle(unknown)
+            if self.model_name and await get_prefer_fewer_models():
+                counts = dict(known)
+                # Stable sorting keeps the shuffled order for equal counts.
+                known_emails.sort(key=counts.__getitem__)
+            self.snapshot = (known_emails, unknown)
         return self.snapshot
 
     def refresh_deadline(self) -> float:

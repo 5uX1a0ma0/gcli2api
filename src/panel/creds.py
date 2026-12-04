@@ -27,6 +27,7 @@ from src.models import (
     CredFileBatchActionRequest
 )
 from src.storage.database import CREDENTIAL_IDENTITY_KEY, get_database
+from src.subscription_tiers import TIERS, normalize_tier
 from src.upstream_errors import parse_upstream_failure
 from src.utils import (
     verify_panel_token,
@@ -75,7 +76,7 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
             return {"status": "error", "message": "缺少 refresh_token"}
 
         email = (data.get("email") or "").strip().lower() or None
-        tier = (data.get("tier") or "").strip().lower() or None
+        tier = normalize_tier(data.get("tier"))
         project_id = (data.get("project_id") or "").strip() or None
         access_token = (str(data.get("access_token") or "")).strip()
         expiry = (str(data.get("expiry") or "")).strip()
@@ -161,7 +162,7 @@ async def _import_single_credential(data: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "status": "success",
             "email": email,
-            "tier": tier,
+            "tier": model_state.get("tier", "unknown"),
             "supported_models": model_state.get("supported_models") or [],
             "models_checked_at": model_state.get("models_checked_at"),
             "message": "导入成功" if models is not None else "导入成功，暂未同步模型列表",
@@ -346,8 +347,8 @@ async def get_creds_status_common(
         raise HTTPException(status_code=400, detail="status_filter 只能是 all、enabled 或 disabled")
     if cooldown_filter and cooldown_filter not in ["all", "in_cooldown", "no_cooldown"]:
         raise HTTPException(status_code=400, detail="cooldown_filter 只能是 all、in_cooldown 或 no_cooldown")
-    if tier_filter and tier_filter not in ["all", "free", "pro", "ultra"]:
-        raise HTTPException(status_code=400, detail="tier_filter 只能是 all、free、pro 或 ultra")
+    if tier_filter and tier_filter not in ("all", *TIERS):
+        raise HTTPException(status_code=400, detail=f"tier_filter 只能是 {'、'.join(('all', *TIERS))}")
 
     database = await get_database()
     result = await database.get_credentials_summary(
@@ -398,7 +399,7 @@ async def download_all_creds_common() -> Response:
                     "access_token": cred.get("access_token", ""),
                     "expiry": cred.get("expiry", ""),
                     "email": email,
-                    "tier": state.get("tier", "pro"),
+                    "tier": state.get("tier", "unknown"),
                     "project_id": state.get("project_id", ""),
                     "supported_models": state.get("supported_models") or [],
                     "models_checked_at": state.get("models_checked_at"),
@@ -452,21 +453,15 @@ async def verify_credential_project_common(email: str) -> JSONResponse:
         log.warning(f"校验凭证 {email}: project_id 获取失败，使用回退值 aicode-consumers")
         project_id = "aicode-consumers"
 
-    # tier 获取失败时保留数据库原值，不覆盖为 None
-    old_state = await database.get_credential_state(email)
-    if not subscription_tier:
-        subscription_tier = old_state.get("tier") or "pro"
-        log.warning(f"校验凭证 {email}: tier 获取失败，保留原值 {subscription_tier}")
-
-    credential_data["project_id"] = project_id
+    # 未识别订阅等级时保留数据库旧值。
+    credential_data.update(project_id=project_id, tier=subscription_tier)
     await database.store_credential(email, credential_data)
-    await database.update_credential_state(email, {
-        "disabled": False, "error_codes": [], "tier": subscription_tier,
-    })
+    await database.update_credential_state(email, {"disabled": False, "error_codes": []})
     # 先保存最终 project，再使用统一刷新入口；探测失败不阻断校验。
     await refresh_credential_models(email, force=True)
     model_state = await database.get_credential_state(email)
     supported_models = model_state.get("supported_models") or []
+    subscription_tier = model_state.get("tier", "unknown")
 
     log.info(
         f"检验凭证成功: {email} - Project ID: {project_id}, Tier: {subscription_tier}, "
@@ -653,7 +648,7 @@ async def export_credential(
             "access_token": cred.get("access_token", ""),
             "expiry": cred.get("expiry", ""),
             "email": email,
-            "tier": state.get("tier", "pro"),
+            "tier": state.get("tier", "unknown"),
             "project_id": cred.get("project_id", ""),
             "supported_models": state.get("supported_models") or [],
             "models_checked_at": state.get("models_checked_at"),

@@ -95,7 +95,7 @@ docker run -d --name agy2api --network host -e API_PASSWORD=api_pwd -e PANEL_PAS
 
 **从源码构建本分支（x64 Linux，Docker Compose v2）**
 
-`model-routing` 分支包含按凭证可用模型自动分流的修改。`compose.local.yml` 使用本地源码构建镜像，前端产物已包含在 `dist/` 中。
+`model-routing` 分支包含按凭证可用模型自动分流的修改。`compose.local.yml` 使用本地源码构建镜像，Docker 会在构建阶段编译并打包前端，无需预先生成 `dist/`。
 
 新部署可在克隆后的源码目录运行：
 
@@ -302,9 +302,10 @@ HTTP 状态码不再推断临时或永久模型禁用。生成 404 默认原样�
 
 **凭证选择模式**
 - `CREDENTIAL_SELECT_MODE`: 凭证选择模式（默认：cache）
-  - `random` — 在支持目标模型的可用凭证中随机负载均衡
+  - `random` — 不保留绑定，同等优先级的可用凭证随机选择
   - `cache` — 缓存匹配（推荐）：以"模型 + system 指令（或首条 user 消息）"哈希会话 key，优先复用仍可用的已绑定凭证，提高 Google 上游 prompt cache 命中率
   - `sticky` — 凭证粘性：尽量复用同一凭证，不支持目标模型、进入 CD 或被禁用时切换
+- `PREFER_FEWER_MODELS`: 优先选择支持模型较少的账号（默认：false）。只给同一优先层的已验证候选排序，不覆盖会话绑定、粘性或同凭证重试。
 - `REDIS_URL`: Redis 连接串（可选）。设置后缓存匹配的会话绑定存入 Redis，多实例共享；未设置时使用进程内存后端
 
 **日志配置**
@@ -395,12 +396,12 @@ for part in response.candidates[0].content.parts:
 
 ```bash
 cd frontend
-npm install
-npm run dev     # 开发模式，端口 3000，代理后端 API
-npm run build    # 构建到 dist/（生产模式使用）
+pnpm install --frozen-lockfile
+pnpm dev       # 开发模式，端口 3000，代理后端 API
+pnpm build     # 直接启动后端前，构建到 ../dist/
 ```
 
-后端直接托管 `dist/` 下编译后的静态文件，无需 Node.js 运行时。
+`dist/` 不提交到仓库。Docker 会自动构建前端；不使用 Docker 时，请先构建再启动后端。运行后端无需 Node.js。
 
 ## 💬 交流群
 

@@ -77,6 +77,7 @@ ENV_MAPPINGS = {
     "REQUEST_LOG_ENABLED": "request_log_enabled",
     "REQUEST_LOG_ERROR_CODES": "request_log_error_codes",
     "CREDENTIAL_SELECT_MODE": "credential_select_mode",
+    "PREFER_FEWER_MODELS": "prefer_fewer_models",
     "HOST": "host",
     "PORT": "port",
     "API_PASSWORD": "api_password",
@@ -904,7 +905,7 @@ CREDENTIAL_SELECT_MODES = ("random", "cache", "sticky")
 async def get_credential_select_mode() -> str:
     """
     凭证选择模式:
-    - random: 完全随机负载均衡（无亲和）
+    - random: 不保留亲和，在同等优先级的候选中随机选择
     - cache:  会话缓存匹配（默认）——相同会话内容复用同一凭证，命中上游 prompt cache
     - sticky: 凭证粘性——尽量保持同一凭证直到其进入 CD 或被禁用
 
@@ -918,6 +919,14 @@ async def get_credential_select_mode() -> str:
         log.warning(f"无效的凭证选择模式: {value}，回落为 cache")
         return "cache"
     return value
+
+
+async def get_prefer_fewer_models() -> bool:
+    """Prefer credentials with fewer verified models when otherwise equally eligible."""
+    value = await get_config_value("prefer_fewer_models", False, "PREFER_FEWER_MODELS")
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return value is True
 
 
 async def get_oauth_proxy_url() -> str:

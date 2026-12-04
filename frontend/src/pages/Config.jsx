@@ -103,16 +103,17 @@ const CONFIG_GROUPS = [
         type: "select",
         note: "先筛选支持目标模型且未禁用、未冷却的凭证，再按所选模式分配",
         options: [
-          { value: "random", label: "完全随机" },
+          { value: "random", label: "随机（无绑定）" },
           { value: "cache", label: "缓存匹配（推荐）" },
           { value: "sticky", label: "凭证不变直到 CD" },
         ],
         descriptions: {
-          random: "完全随机负载均衡：每次请求从可用凭证中随机挑选一个，最均匀地分摊负载，但相同会话可能命中不同凭证，无法利用上游 prompt cache。",
+          random: "不保留会话绑定；同等优先级的凭证随机选择。",
           cache: "缓存匹配（默认推荐）：以\"模型 + system 指令（或首条 user 消息）\"哈希出会话 key，相同会话始终复用同一凭证——命中 Google 上游的 prompt cache，长对话更快、更省 token。凭证进入 CD 后自动切换并重新绑定。建议搭配 Redis（REDIS_URL）实现多实例共享。",
           sticky: "凭证粘性：所有请求锁定同一个凭证，直到该凭证进入冷却（CD）或被禁用才切换到下一个。适合最大化单凭证的缓存命中，但负载不均——单凭证扛满全量请求，其余凭证闲置。",
         },
       },
+      { key: "prefer_fewer_models", label: "优先选择支持模型较少的账号", type: "bool" },
     ],
   },
   {

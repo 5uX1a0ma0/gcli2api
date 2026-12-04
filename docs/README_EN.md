@@ -647,12 +647,12 @@ The panel frontend source lives in `frontend/` (React + Vite + Tailwind CSS):
 
 ```bash
 cd frontend
-npm install
-npm run dev     # Development mode, port 3000, proxies backend API
-npm run build    # Build to dist/ (used in production)
+pnpm install --frozen-lockfile
+pnpm dev       # Development mode, port 3000, proxies backend API
+pnpm build     # Build to ../dist/ before starting the backend directly
 ```
 
-The backend serves the compiled static files under `dist/` directly; no Node.js runtime required.
+Docker builds the frontend automatically. For a non-Docker deployment, build it first; the backend serves the resulting `dist/` without Node.js at runtime.
 
 ## 💬 Community
 

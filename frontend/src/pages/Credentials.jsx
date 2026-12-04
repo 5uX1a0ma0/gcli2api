@@ -23,6 +23,14 @@ import CredentialDeduplication from "../components/CredentialDeduplication";
 import api from "../api";
 import { runBatchVerification } from "../utils/batchVerification";
 
+const TIER_BADGES = new Map([
+  ["free", { label: "Free", style: "bg-blue-500/10 text-blue-400 border-blue-500/30" }],
+  ["plus", { label: "Plus", style: "bg-teal-500/10 text-teal-400 border-teal-500/30" }],
+  ["pro", { label: "Pro", style: "bg-amber-500/10 text-amber-400 border-amber-500/30" }],
+  ["ultra", { label: "Ultra", style: "bg-red-500/10 text-red-400 border-red-500/30" }],
+  ["unknown", { label: "未知", style: "bg-gray-500/10 text-gray-400 border-gray-500/30" }],
+]);
+
 export default function Credentials() {
   const [items, setItems] = useState([]);
   const [stats, setStats] = useState({ total: 0, normal: 0, disabled: 0 });
@@ -432,13 +440,6 @@ export default function Credentials() {
     return h > 0 ? `${h}h${m}m` : m > 0 ? `${m}m${s}s` : `${s}s`;
   };
 
-  const tierStyle = (tier) =>
-    tier === "ultra"
-      ? "bg-red-500/10 text-red-400 border-red-500/30"
-      : tier === "pro"
-      ? "bg-amber-500/10 text-amber-400 border-amber-500/30"
-      : "bg-blue-500/10 text-blue-400 border-blue-500/30";
-
   return (
     <div className="space-y-4 sm:space-y-6">
       {/* 消息弹窗 */}
@@ -546,9 +547,7 @@ export default function Credentials() {
           className="w-full sm:w-32"
           options={[
             { value: "all", label: "Tier: 全部" },
-            { value: "free", label: "Free" },
-            { value: "pro", label: "Pro" },
-            { value: "ultra", label: "Ultra" },
+            ...Array.from(TIER_BADGES, ([value, { label }]) => ({ value, label })),
           ]}
         />
         <Select
@@ -743,6 +742,7 @@ export default function Credentials() {
       ) : (
         <div className="grid gap-3 sm:gap-4 grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
           {items.map((cred) => {
+            const tier = TIER_BADGES.get(cred.tier) ?? TIER_BADGES.get("unknown");
             const cooldownText = getCooldownText(cred.model_cooldowns);
             const busy = busyFiles.has(cred.email);
             return (
@@ -768,9 +768,9 @@ export default function Credentials() {
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span
-                        className={`text-xs px-2 py-0.5 rounded-full border ${tierStyle(cred.tier)}`}
+                        className={`text-xs px-2 py-0.5 rounded-full border ${tier.style}`}
                       >
-                        {cred.tier || "pro"}
+                        {tier.label}
                       </span>
                       {cred.disabled ? (
                         <span className="text-red-400 text-xs flex items-center gap-1">

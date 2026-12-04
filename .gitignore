@@ -1,12 +1,12 @@
 # Credential files - should never be committed
 *.json
 !package.json
-!package-lock.json
 !tsconfig.json
 *.toml
 !pyproject.toml
 creds/
 data/
+/antigravity_credentials*.zip
 CLAUDE.md
 GEMINI.md
 .kiro
@@ -23,8 +23,6 @@ __pycache__/
 .Python
 build/
 develop-eggs/
-!dist/
-!dist/**
 downloads/
 eggs/
 .eggs/
@@ -41,8 +39,10 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-# Node (frontend)
+# Frontend build and local regression tests
 frontend/node_modules/
+/dist/
+/tests/
 
 # PyInstaller
 *.manifest

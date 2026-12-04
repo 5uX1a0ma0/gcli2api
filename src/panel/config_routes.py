@@ -81,8 +81,9 @@ async def get_config(token: str = Depends(verify_panel_token)):
         current_config["request_log_enabled"] = await config.get_request_log_enabled()
         current_config["request_log_error_codes"] = await config.get_request_log_error_codes()
 
-        # 凭证选择模式
+        # 凭证选择
         current_config["credential_select_mode"] = await config.get_credential_select_mode()
+        current_config["prefer_fewer_models"] = await config.get_prefer_fewer_models()
 
         # 服务器配置
         current_config["host"] = await config.get_server_host()
@@ -104,7 +105,9 @@ async def get_config(token: str = Depends(verify_panel_token)):
                 | config.LEGACY_PROMPT_REWRITE_KEYS
                 | config.UPSTREAM_MAX_RETRIES_KEYS
                 | config.LEGACY_UPSTREAM_MAX_RETRIES_KEYS
-            ) and key not in (*_LEGACY_UPSTREAM_CODE_KEYS, _UPSTREAM_RULES_KEY, "auto_ban_enabled"):
+            ) and key not in (
+                *_LEGACY_UPSTREAM_CODE_KEYS, _UPSTREAM_RULES_KEY, "auto_ban_enabled", "prefer_fewer_models",
+            ):
                 current_config[key] = value
 
         # 返回同一份有效配置及旧别名，避免旧数据库字段覆盖迁移/环境变量结果。
@@ -287,8 +290,10 @@ async def save_config(request: ConfigSaveRequest, token: str = Depends(verify_pa
         # 验证凭证选择模式
         if "credential_select_mode" in new_config:
             mode = new_config["credential_select_mode"]
-            if mode not in ("random", "cache", "sticky"):
+            if mode not in config.CREDENTIAL_SELECT_MODES:
                 raise HTTPException(status_code=400, detail="凭证选择模式必须是 random / cache / sticky")
+        if "prefer_fewer_models" in new_config and not isinstance(new_config["prefer_fewer_models"], bool):
+            raise HTTPException(status_code=400, detail="优先选择支持模型较少的账号开关必须是布尔值")
 
         # 验证服务器配置
         if "host" in new_config:
