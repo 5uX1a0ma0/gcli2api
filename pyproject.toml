@@ -18,7 +18,9 @@ classifiers = [
 ]
 dependencies = [
     "aiofiles>=24.1.0",
-    "fastapi>=0.116.1",
+    # Keep the telemetry API compatible with FastAPI's positional get_logger calls.
+    "fastapi==0.165.1",
+    "opentelemetry-api==1.45.3",
     "httpx[socks]>=0.28.1",
     "oauthlib>=3.3.1",
     "pydantic>=2.11.7",
